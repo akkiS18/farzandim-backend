@@ -960,6 +960,45 @@ func SendGradeCommentNotificationToTeachers(schoolID string, gradeID int, commen
 	}()
 }
 
+// SendDirectTelegramReminder delivers a text reminder asynchronously to explicit Telegram chat IDs.
+// Returns the number of valid Telegram recipients queued.
+func SendDirectTelegramReminder(schoolID string, telegramIDs []string, message string) int {
+	if schoolID == "" || strings.TrimSpace(message) == "" || len(telegramIDs) == 0 || db.CentralDB == nil {
+		return 0
+	}
+	var token string
+	err := db.CentralDB.QueryRow("SELECT bot_token FROM schools WHERE id = $1 AND is_deleted = false", schoolID).Scan(&token)
+	if err != nil || token == "" {
+		return 0
+	}
+
+	var chatIDs []int64
+	seen := make(map[int64]bool)
+	for _, raw := range telegramIDs {
+		tid := strings.TrimSpace(raw)
+		if tid == "" {
+			continue
+		}
+		var cid int64
+		fmt.Sscanf(tid, "%d", &cid)
+		if cid != 0 && !seen[cid] {
+			seen[cid] = true
+			chatIDs = append(chatIDs, cid)
+		}
+	}
+	if len(chatIDs) == 0 {
+		return 0
+	}
+
+	go func() {
+		for _, cid := range chatIDs {
+			Manager.sendTextMessage(token, cid, message)
+			time.Sleep(35 * time.Millisecond)
+		}
+	}()
+	return len(chatIDs)
+}
+
 // SendMenuCommentNotificationToAdvisors sends parent comments on food menus directly to the child's class advisor
 func SendMenuCommentNotificationToAdvisors(schoolID string, menuDate time.Time, commentText string, parentID int) {
 	var token string

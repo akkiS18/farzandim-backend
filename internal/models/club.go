@@ -13,6 +13,9 @@ type Club struct {
 	SubjectName        string         `json:"subject_name,omitempty"`
 	TeacherID          int            `json:"teacher_id"`
 	TeacherName        string         `json:"teacher_name,omitempty"`
+	Room               string         `json:"room,omitempty"`
+	StudentsCount      int            `json:"students_count"`
+	GradedToday        bool           `json:"graded_today"`
 	AllowedClassLevels pq.Int64Array  `json:"allowed_class_levels"`
 	IsDeleted          bool           `json:"is_deleted"`
 	DeletedAt          *time.Time     `json:"deleted_at,omitempty"`
@@ -48,6 +51,7 @@ type ClubSchedule struct {
 type CreateClubRequest struct {
 	Name               string  `json:"name" binding:"required"`
 	SubjectID          int     `json:"subject_id" binding:"required"`
+	Room               string  `json:"room"`
 	AllowedClassLevels []int64 `json:"allowed_class_levels" binding:"required"`
 	ExtraStudentIDs    []int   `json:"extra_student_ids"`
 }
@@ -55,6 +59,7 @@ type CreateClubRequest struct {
 type UpdateClubRequest struct {
 	Name               string  `json:"name" binding:"required"`
 	SubjectID          int     `json:"subject_id" binding:"required"`
+	Room               string  `json:"room"`
 	AllowedClassLevels []int64 `json:"allowed_class_levels" binding:"required"`
 }
 
@@ -90,5 +95,6 @@ type GradeClubStudentInput struct {
 
 type BatchSaveClubGradesRequest struct {
 	LessonDate string                  `json:"lesson_date" binding:"required"`
+	Topic      string                  `json:"topic"`
 	Grades     []GradeClubStudentInput `json:"grades" binding:"required"`
 }

@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"database/sql"
+	"fmt"
 	"net/http"
 	"sort"
 	"strconv"
@@ -218,7 +219,7 @@ func (h *CommentHandler) GetCommentsFeed(c *gin.Context) {
 	gradeQuery := `
 		SELECT gc.id, 'GRADE' as type, g.id as grade_id, 
 		       COALESCE((SELECT sp.parent_id FROM student_parents sp WHERE sp.student_id = g.student_id LIMIT 1), 0) as parent_id,
-		       gc.author_id, gc.content, gc.created_at, 
+		       gc.author_id, gc.content, COALESCE(gc.is_read, false), gc.read_at, gc.created_at, 
 		       au.first_name || ' ' || au.last_name as author_name,
 		       s.name as subject_name, g.value as grade_value,
 		       stu_u.last_name || ' ' || stu_u.first_name as student_name,
@@ -251,13 +252,17 @@ func (h *CommentHandler) GetCommentsFeed(c *gin.Context) {
 		for rows.Next() {
 			var fc models.FeedbackComment
 			var gradeID int
+			var readAt sql.NullTime
 			err := rows.Scan(
-				&fc.ID, &fc.Type, &gradeID, &fc.ParentID, &fc.AuthorID, &fc.Content, &fc.CreatedAt,
+				&fc.ID, &fc.Type, &gradeID, &fc.ParentID, &fc.AuthorID, &fc.Content, &fc.IsRead, &readAt, &fc.CreatedAt,
 				&fc.AuthorName, &fc.SubjectName, &fc.GradeValue,
 				&fc.StudentName, &fc.ClassName,
 			)
 			if err == nil {
 				fc.GradeID = &gradeID
+				if readAt.Valid {
+					fc.ReadAt = &readAt.Time
+				}
 				feed = append(feed, fc)
 			}
 		}
@@ -265,7 +270,7 @@ func (h *CommentHandler) GetCommentsFeed(c *gin.Context) {
 
 	// 2. Fetch menu comments based on role
 	menuQuery := `
-		SELECT mc.id, 'MENU' as type, 0 as grade_id, mc.parent_id, mc.author_id, mc.content, mc.created_at, 
+		SELECT mc.id, 'MENU' as type, 0 as grade_id, mc.parent_id, mc.author_id, mc.content, COALESCE(mc.is_read, false), mc.read_at, mc.created_at, 
 		       au.first_name || ' ' || au.last_name as author_name,
 		       mc.menu_date
 		FROM menu_comments mc
@@ -289,13 +294,17 @@ func (h *CommentHandler) GetCommentsFeed(c *gin.Context) {
 		for mRows.Next() {
 			var fc models.FeedbackComment
 			var menuDate time.Time
+			var readAt sql.NullTime
 			err := mRows.Scan(
-				&fc.ID, &fc.Type, &fc.GradeID, &fc.ParentID, &fc.AuthorID, &fc.Content, &fc.CreatedAt,
+				&fc.ID, &fc.Type, &fc.GradeID, &fc.ParentID, &fc.AuthorID, &fc.Content, &fc.IsRead, &readAt, &fc.CreatedAt,
 				&fc.AuthorName, &menuDate,
 			)
 			if err == nil {
 				fc.MenuDate = &menuDate
 				fc.GradeID = nil // set explicit nil for Menu comments
+				if readAt.Valid {
+					fc.ReadAt = &readAt.Time
+				}
 				feed = append(feed, fc)
 			}
 		}
@@ -310,12 +319,14 @@ func (h *CommentHandler) GetCommentsFeed(c *gin.Context) {
 }
 
 type ChatMessage struct {
-	ID         int       `json:"id"`
-	AuthorID   int       `json:"author_id"`
-	AuthorName string    `json:"author_name"`
-	Role       string    `json:"role"`
-	Content    string    `json:"content"`
-	CreatedAt  time.Time `json:"created_at"`
+	ID         int        `json:"id"`
+	AuthorID   int        `json:"author_id"`
+	AuthorName string     `json:"author_name"`
+	Role       string     `json:"role"`
+	Content    string     `json:"content"`
+	IsRead     bool       `json:"is_read"`
+	ReadAt     *time.Time `json:"read_at,omitempty"`
+	CreatedAt  time.Time  `json:"created_at"`
 }
 
 // GetGradeComments handles GET /api/schools/grades/:id/comments
@@ -376,7 +387,7 @@ func (h *CommentHandler) GetGradeComments(c *gin.Context) {
 
 	query := `
 		SELECT gc.id, gc.author_id, u.first_name || ' ' || u.last_name as author_name, 
-		       r.name as role, gc.content, gc.created_at
+		       r.name as role, gc.content, COALESCE(gc.is_read, false), gc.read_at, gc.created_at
 		FROM grade_comments gc
 		JOIN users u ON gc.author_id = u.id
 		JOIN roles r ON u.role_id = r.id
@@ -393,8 +404,12 @@ func (h *CommentHandler) GetGradeComments(c *gin.Context) {
 	messages := []ChatMessage{}
 	for rows.Next() {
 		var msg ChatMessage
-		err := rows.Scan(&msg.ID, &msg.AuthorID, &msg.AuthorName, &msg.Role, &msg.Content, &msg.CreatedAt)
+		var readAt sql.NullTime
+		err := rows.Scan(&msg.ID, &msg.AuthorID, &msg.AuthorName, &msg.Role, &msg.Content, &msg.IsRead, &readAt, &msg.CreatedAt)
 		if err == nil {
+			if readAt.Valid {
+				msg.ReadAt = &readAt.Time
+			}
 			messages = append(messages, msg)
 		}
 	}
@@ -462,7 +477,7 @@ func (h *CommentHandler) GetMenuComments(c *gin.Context) {
 
 	query := `
 		SELECT mc.id, mc.author_id, u.first_name || ' ' || u.last_name as author_name, 
-		       r.name as role, mc.content, mc.created_at
+		       r.name as role, mc.content, COALESCE(mc.is_read, false), mc.read_at, mc.created_at
 		FROM menu_comments mc
 		JOIN users u ON mc.author_id = u.id
 		JOIN roles r ON u.role_id = r.id
@@ -479,11 +494,116 @@ func (h *CommentHandler) GetMenuComments(c *gin.Context) {
 	messages := []ChatMessage{}
 	for rows.Next() {
 		var msg ChatMessage
-		err := rows.Scan(&msg.ID, &msg.AuthorID, &msg.AuthorName, &msg.Role, &msg.Content, &msg.CreatedAt)
+		var readAt sql.NullTime
+		err := rows.Scan(&msg.ID, &msg.AuthorID, &msg.AuthorName, &msg.Role, &msg.Content, &msg.IsRead, &readAt, &msg.CreatedAt)
 		if err == nil {
+			if readAt.Valid {
+				msg.ReadAt = &readAt.Time
+			}
 			messages = append(messages, msg)
 		}
 	}
 
 	c.JSON(http.StatusOK, messages)
+}
+
+// MarkGradeCommentsRead marks incoming comments on a grade as read by the current user.
+func (h *CommentHandler) MarkGradeCommentsRead(c *gin.Context) {
+	gradeID, err := strconv.Atoi(c.Param("id"))
+	if err != nil || gradeID <= 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid grade ID"})
+		return
+	}
+	dbConn := c.MustGet("tenantDB").(*sql.DB)
+	userID, _ := strconv.Atoi(fmt.Sprintf("%v", c.MustGet("userID")))
+
+	res, err := dbConn.Exec(`
+		UPDATE grade_comments
+		SET is_read = true, read_at = NOW()
+		WHERE grade_id = $1 AND author_id <> $2 AND is_read = false
+	`, gradeID, userID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Izohlarni o'qilgan qilishda xatolik", "details": err.Error()})
+		return
+	}
+	aff, _ := res.RowsAffected()
+	c.JSON(http.StatusOK, gin.H{"updated_count": aff})
+}
+
+// MarkMenuCommentsRead marks incoming menu comments for (menu_date, parent_id) as read.
+func (h *CommentHandler) MarkMenuCommentsRead(c *gin.Context) {
+	var req struct {
+		MenuDate string `json:"menu_date" binding:"required"`
+		ParentID int    `json:"parent_id" binding:"required"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "menu_date va parent_id majburiy"})
+		return
+	}
+	menuDate, err := time.Parse("2006-01-02", req.MenuDate)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "menu_date formati noto'g'ri"})
+		return
+	}
+	dbConn := c.MustGet("tenantDB").(*sql.DB)
+	userID, _ := strconv.Atoi(fmt.Sprintf("%v", c.MustGet("userID")))
+
+	res, err := dbConn.Exec(`
+		UPDATE menu_comments
+		SET is_read = true, read_at = NOW()
+		WHERE menu_date = $1 AND parent_id = $2 AND author_id <> $3 AND is_read = false
+	`, menuDate, req.ParentID, userID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Izohlarni o'qilgan qilishda xatolik", "details": err.Error()})
+		return
+	}
+	aff, _ := res.RowsAffected()
+	c.JSON(http.StatusOK, gin.H{"updated_count": aff})
+}
+
+// GetUnreadCommentsCount returns total unread incoming grade + menu comments for the caller.
+func (h *CommentHandler) GetUnreadCommentsCount(c *gin.Context) {
+	dbConn := c.MustGet("tenantDB").(*sql.DB)
+	userID, _ := strconv.Atoi(fmt.Sprintf("%v", c.MustGet("userID")))
+	role, _ := c.MustGet("role").(string)
+
+	var gradeUnread int
+	_ = dbConn.QueryRow(`
+		SELECT COUNT(*)::int
+		FROM grade_comments gc
+		JOIN grades g ON gc.grade_id = g.id
+		JOIN students stu ON g.student_id = stu.id
+		WHERE gc.is_read = false AND gc.author_id <> $1
+		  AND (
+			$2 = 'ADMIN'
+			OR ($2 = 'PARENT' AND g.student_id IN (SELECT student_id FROM student_parents WHERE parent_id = $1))
+			OR ($2 IN ('MAIN_TEACHER', 'SUBJECT_TEACHER') AND (
+				g.teacher_id = $1
+				OR stu.class_id IN (SELECT class_id FROM class_teachers WHERE teacher_id = $1 AND is_main_teacher = true AND is_deleted = false)
+			))
+		  )
+	`, userID, role).Scan(&gradeUnread)
+
+	var menuUnread int
+	_ = dbConn.QueryRow(`
+		SELECT COUNT(*)::int
+		FROM menu_comments mc
+		WHERE mc.is_read = false AND mc.author_id <> $1
+		  AND (
+			$2 = 'ADMIN'
+			OR ($2 = 'PARENT' AND mc.parent_id = $1)
+			OR ($2 IN ('MAIN_TEACHER', 'SUBJECT_TEACHER') AND EXISTS (
+				SELECT 1 FROM class_teachers ct
+				JOIN students s ON ct.class_id = s.class_id AND s.is_deleted = false
+				JOIN student_parents sp ON s.id = sp.student_id
+				WHERE ct.teacher_id = $1 AND ct.is_main_teacher = true AND sp.parent_id = mc.parent_id AND ct.is_deleted = false
+			))
+		  )
+	`, userID, role).Scan(&menuUnread)
+
+	c.JSON(http.StatusOK, gin.H{
+		"grade_unread": gradeUnread,
+		"menu_unread":  menuUnread,
+		"total_unread": gradeUnread + menuUnread,
+	})
 }

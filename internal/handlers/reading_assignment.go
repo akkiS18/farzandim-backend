@@ -216,6 +216,43 @@ func (h *ReadingAssignmentHandler) ListAssignments(c *gin.Context) {
 			ra.Books = books
 		}
 
+		// Summary stats for this reading assignment
+		var totalStudents, completedCount int
+		var avgGrade sql.NullFloat64
+		_ = dbConn.QueryRow(`
+			SELECT COUNT(DISTINCT student_id)::int,
+			       COUNT(DISTINCT CASE WHEN status IN ('completed', 'graded') THEN student_id END)::int,
+			       ROUND(AVG(numeric_value)::numeric, 1)::float8
+			FROM student_reading_progress
+			WHERE assignment_id = $1
+		`, ra.ID).Scan(&totalStudents, &completedCount, &avgGrade)
+		ra.TotalStudents = totalStudents
+		ra.CompletedCount = completedCount
+		if avgGrade.Valid {
+			val := avgGrade.Float64
+			ra.AvgGrade = &val
+		}
+
+		cRows, cErr := dbConn.Query(`
+			SELECT DISTINCT cl.name
+			FROM student_reading_progress srp
+			JOIN students s ON s.id = srp.student_id AND s.is_deleted = false
+			JOIN classes cl ON cl.id = s.class_id AND cl.is_deleted = false
+			WHERE srp.assignment_id = $1
+			ORDER BY cl.name
+		`, ra.ID)
+		if cErr == nil {
+			var classNames []string
+			for cRows.Next() {
+				var cn string
+				if cRows.Scan(&cn) == nil && cn != "" {
+					classNames = append(classNames, cn)
+				}
+			}
+			cRows.Close()
+			ra.ClassNames = classNames
+		}
+
 		assignments = append(assignments, ra)
 	}
 

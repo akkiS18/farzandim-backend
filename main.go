@@ -128,6 +128,8 @@ func main() {
 	tenantGroup.Use(middleware.TenantMiddleware())
 	{
 		tenantGroup.POST("/login", authHandler.LoginTenantUser)
+		tenantGroup.POST("/parent-access/verify", authHandler.VerifyParentAccessCode)
+		tenantGroup.POST("/parent-access/redeem", authHandler.RedeemParentAccessCode)
 
 		tenantGroup.GET("/ping", func(c *gin.Context) {
 			c.JSON(200, gin.H{
@@ -156,6 +158,9 @@ func main() {
 		authTenantGroup.GET("/classes/:id/schedule-exceptions", scheduleHandler.ListScheduleExceptions)
 		authTenantGroup.POST("/classes/:id/schedule-exceptions", middleware.RequireRole("ADMIN", "MAIN_TEACHER"), scheduleHandler.SaveScheduleException)
 		authTenantGroup.DELETE("/classes/:id/schedule-exceptions/:exception_id", middleware.RequireRole("ADMIN", "MAIN_TEACHER"), scheduleHandler.DeleteScheduleException)
+		authTenantGroup.POST("/classes/:id/schedule/check-conflicts", middleware.RequireRole("ADMIN", "MAIN_TEACHER"), scheduleHandler.CheckScheduleConflicts)
+		authTenantGroup.GET("/bell-times", scheduleHandler.GetBellTimes)
+		authTenantGroup.PUT("/bell-times", middleware.RequireRole("ADMIN", "MAIN_TEACHER"), scheduleHandler.SaveBellTimes)
 
 		// Date Range Presets (To'plamlar) APIs
 		authTenantGroup.GET("/date-range-presets", dateRangePresetHandler.List)
@@ -219,6 +224,7 @@ func main() {
 		authTenantGroup.GET("/import/template/menu/exception", middleware.RequireRole("ADMIN", "MAIN_TEACHER"), menuHandler.ExportMenuExceptionTemplate)
 		
 		authTenantGroup.GET("/reports/social-passport", middleware.RequireRole("ADMIN", "MAIN_TEACHER", "SUBJECT_TEACHER"), reportHandler.ExportSocialPassport)
+		authTenantGroup.GET("/reports/journal-export", middleware.RequireRole("ADMIN", "MAIN_TEACHER", "SUBJECT_TEACHER"), reportHandler.ExportJournalExcel)
 
 		authTenantGroup.POST("/classes/:id/students", tenantUserHandler.CreateClassStudent)
 		authTenantGroup.POST("/classes/:id/transfer-students", middleware.RequireRole("ADMIN", "MAIN_TEACHER", "SUBJECT_TEACHER"), tenantUserHandler.TransferStudentsClass)
@@ -234,6 +240,7 @@ func main() {
 		authTenantGroup.POST("/teachers", middleware.RequireRole("ADMIN"), tenantUserHandler.CreateTeacher)
 		authTenantGroup.GET("/teachers", tenantUserHandler.ListTeachers)
 		authTenantGroup.GET("/teachers/today-lessons", middleware.RequireRole("ADMIN", "MAIN_TEACHER", "SUBJECT_TEACHER"), scheduleHandler.GetTeacherTodayLessons)
+		authTenantGroup.GET("/teachers/month-summary", middleware.RequireRole("ADMIN", "MAIN_TEACHER", "SUBJECT_TEACHER"), scheduleHandler.GetTeacherMonthSummary)
 		authTenantGroup.PUT("/teachers/:id", middleware.RequireRole("ADMIN", "MAIN_TEACHER", "SUBJECT_TEACHER"), tenantUserHandler.UpdateTeacher)
 		authTenantGroup.DELETE("/teachers/:id", middleware.RequireRole("ADMIN"), tenantUserHandler.DeleteTeacher)
 		authTenantGroup.GET("/classes/:id/teachers", tenantUserHandler.ListClassTeachers)
@@ -255,6 +262,8 @@ func main() {
 		authTenantGroup.PUT("/parents/:parent_id", parentHandler.UpdateParent)
 		authTenantGroup.POST("/parents/check-passports", parentHandler.CheckParentPassports)
 		authTenantGroup.POST("/parents/resolve-conflict", parentHandler.ResolveParentConflict)
+		authTenantGroup.POST("/parents/:parent_id/access-code", parentHandler.GenerateParentAccessCode)
+		authTenantGroup.GET("/parents/:parent_id/access-code", parentHandler.GetParentAccessCode)
 
 		authTenantGroup.GET("/grading-systems", gradingSystemHandler.ListGradingSystems)
 		authTenantGroup.GET("/grading-systems/active", gradingSystemHandler.GetActiveGradingSystem)
@@ -311,6 +320,10 @@ func main() {
 		authTenantGroup.DELETE("/announcements/:id", middleware.RequireRole("ADMIN"), announcementHandler.DeleteAnnouncement)
 		authTenantGroup.POST("/announcements/:id/vote", announcementHandler.VotePoll)
 		authTenantGroup.GET("/announcements/:id/poll-voters", announcementHandler.GetPollVoters)
+		authTenantGroup.PUT("/announcements/:id/publish", middleware.RequireRole("ADMIN", "MAIN_TEACHER", "SUBJECT_TEACHER"), announcementHandler.PublishAnnouncement)
+		authTenantGroup.POST("/announcements/:id/view", announcementHandler.TrackAnnouncementView)
+		authTenantGroup.GET("/announcements/:id/poll-non-voters", middleware.RequireRole("ADMIN", "MAIN_TEACHER", "SUBJECT_TEACHER"), announcementHandler.GetPollNonVoters)
+		authTenantGroup.POST("/announcements/:id/poll-remind", middleware.RequireRole("ADMIN", "MAIN_TEACHER", "SUBJECT_TEACHER"), announcementHandler.RemindPollNonVoters)
 
 		// Comments & Feedback Loop
 		authTenantGroup.POST("/grades/:id/comments", middleware.RequireRole("PARENT", "ADMIN", "MAIN_TEACHER", "SUBJECT_TEACHER"), commentHandler.CreateGradeComment)
@@ -318,6 +331,9 @@ func main() {
 		authTenantGroup.GET("/grades/:id/comments", middleware.RequireRole("PARENT", "ADMIN", "MAIN_TEACHER", "SUBJECT_TEACHER"), commentHandler.GetGradeComments)
 		authTenantGroup.GET("/menu/comments", middleware.RequireRole("PARENT", "ADMIN", "MAIN_TEACHER", "SUBJECT_TEACHER"), commentHandler.GetMenuComments)
 		authTenantGroup.GET("/comments/feed", middleware.RequireRole("ADMIN", "MAIN_TEACHER", "SUBJECT_TEACHER", "PARENT"), commentHandler.GetCommentsFeed)
+		authTenantGroup.POST("/grades/:id/comments/read", middleware.RequireRole("PARENT", "ADMIN", "MAIN_TEACHER", "SUBJECT_TEACHER"), commentHandler.MarkGradeCommentsRead)
+		authTenantGroup.POST("/menu/comments/read", middleware.RequireRole("PARENT", "ADMIN", "MAIN_TEACHER", "SUBJECT_TEACHER"), commentHandler.MarkMenuCommentsRead)
+		authTenantGroup.GET("/comments/unread-count", middleware.RequireRole("ADMIN", "MAIN_TEACHER", "SUBJECT_TEACHER", "PARENT"), commentHandler.GetUnreadCommentsCount)
 
 		// Extracurricular Clubs
 		authTenantGroup.POST("/clubs", middleware.RequireRole("ADMIN", "MAIN_TEACHER", "SUBJECT_TEACHER"), clubHandler.CreateClub)
@@ -335,6 +351,7 @@ func main() {
 		authTenantGroup.GET("/clubs/:id/grades", middleware.RequireRole("ADMIN", "MAIN_TEACHER", "SUBJECT_TEACHER", "PARENT"), clubHandler.GetClubGradesByDate)
 		authTenantGroup.GET("/clubs/:id/grades/history", middleware.RequireRole("ADMIN", "MAIN_TEACHER", "SUBJECT_TEACHER", "PARENT"), clubHandler.GetClubGradeHistory)
 		authTenantGroup.POST("/clubs/:id/grades", middleware.RequireRole("ADMIN", "MAIN_TEACHER", "SUBJECT_TEACHER"), clubHandler.SaveClubGradesBatch)
+		authTenantGroup.GET("/clubs/:id/topic", middleware.RequireRole("ADMIN", "MAIN_TEACHER", "SUBJECT_TEACHER", "PARENT"), clubHandler.GetClubTopicByDate)
 		authTenantGroup.GET("/student/club-grades", middleware.RequireRole("ADMIN", "MAIN_TEACHER", "SUBJECT_TEACHER", "PARENT", "STUDENT"), clubHandler.GetStudentClubGrades)
 
 		// Telegram Bot Settings

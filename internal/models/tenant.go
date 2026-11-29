@@ -217,21 +217,25 @@ type PollOptionResponse struct {
 }
 
 type Announcement struct {
-	ImageURLs   []string             `json:"image_urls"`
-	ID          int                  `json:"id" db:"id"`
-	Title       string               `json:"title" db:"title"`
-	Content     string               `json:"content" db:"content"`
-	AuthorID    int                  `json:"author_id" db:"author_id"`
-	AuthorName  string               `json:"author_name,omitempty" db:"author_name"`
-	IsPoll      bool                 `json:"is_poll" db:"is_poll"`
-	PollOptions []PollOptionResponse `json:"poll_options,omitempty"`
-	IsDeleted   bool                 `json:"is_deleted" db:"is_deleted"`
-	DeletedAt   *time.Time           `json:"deleted_at,omitempty" db:"deleted_at"`
-	CreatedAt   time.Time            `json:"created_at" db:"created_at"`
-	UpdatedAt   time.Time            `json:"updated_at" db:"updated_at"`
-	ClassIDs    []int                `json:"class_ids,omitempty"`   // Helper for API
-	LevelIDs    []int                `json:"level_ids,omitempty"`   // Helper for API
-	StudentIDs  []int                `json:"student_ids,omitempty"` // Helper for API
+	ImageURLs    []string             `json:"image_urls"`
+	ID           int                  `json:"id" db:"id"`
+	Title        string               `json:"title" db:"title"`
+	Content      string               `json:"content" db:"content"`
+	AuthorID     int                  `json:"author_id" db:"author_id"`
+	AuthorName   string               `json:"author_name,omitempty" db:"author_name"`
+	IsPoll       bool                 `json:"is_poll" db:"is_poll"`
+	IsDraft      bool                 `json:"is_draft" db:"is_draft"`
+	SendWeb      bool                 `json:"send_web" db:"send_web"`
+	SendTelegram bool                 `json:"send_telegram" db:"send_telegram"`
+	ViewsCount   int                  `json:"views_count" db:"views_count"`
+	PollOptions  []PollOptionResponse `json:"poll_options,omitempty"`
+	IsDeleted    bool                 `json:"is_deleted" db:"is_deleted"`
+	DeletedAt    *time.Time           `json:"deleted_at,omitempty" db:"deleted_at"`
+	CreatedAt    time.Time            `json:"created_at" db:"created_at"`
+	UpdatedAt    time.Time            `json:"updated_at" db:"updated_at"`
+	ClassIDs     []int                `json:"class_ids,omitempty"`   // Helper for API
+	LevelIDs     []int                `json:"level_ids,omitempty"`   // Helper for API
+	StudentIDs   []int                `json:"student_ids,omitempty"` // Helper for API
 }
 
 type AnnouncementClass struct {
@@ -250,20 +254,24 @@ type AnnouncementStudent struct {
 }
 
 type GradeComment struct {
-	ID        int       `json:"id" db:"id"`
-	GradeID   int       `json:"grade_id" db:"grade_id"`
-	AuthorID  int       `json:"author_id" db:"author_id"`
-	Content   string    `json:"content" db:"content"`
-	CreatedAt time.Time `json:"created_at" db:"created_at"`
+	ID        int        `json:"id" db:"id"`
+	GradeID   int        `json:"grade_id" db:"grade_id"`
+	AuthorID  int        `json:"author_id" db:"author_id"`
+	Content   string     `json:"content" db:"content"`
+	IsRead    bool       `json:"is_read" db:"is_read"`
+	ReadAt    *time.Time `json:"read_at,omitempty" db:"read_at"`
+	CreatedAt time.Time  `json:"created_at" db:"created_at"`
 }
 
 type MenuComment struct {
-	ID        int       `json:"id" db:"id"`
-	MenuDate  time.Time `json:"menu_date" db:"menu_date"`
-	ParentID  int       `json:"parent_id" db:"parent_id"`
-	AuthorID  int       `json:"author_id" db:"author_id"`
-	Content   string    `json:"content" db:"content"`
-	CreatedAt time.Time `json:"created_at" db:"created_at"`
+	ID        int        `json:"id" db:"id"`
+	MenuDate  time.Time  `json:"menu_date" db:"menu_date"`
+	ParentID  int        `json:"parent_id" db:"parent_id"`
+	AuthorID  int        `json:"author_id" db:"author_id"`
+	Content   string     `json:"content" db:"content"`
+	IsRead    bool       `json:"is_read" db:"is_read"`
+	ReadAt    *time.Time `json:"read_at,omitempty" db:"read_at"`
+	CreatedAt time.Time  `json:"created_at" db:"created_at"`
 }
 
 type FeedbackComment struct {
@@ -273,6 +281,8 @@ type FeedbackComment struct {
 	ParentID    int        `json:"parent_id" db:"parent_id"`
 	AuthorID    int        `json:"author_id" db:"author_id"`
 	Content     string     `json:"content" db:"content"`
+	IsRead      bool       `json:"is_read" db:"is_read"`
+	ReadAt      *time.Time `json:"read_at,omitempty" db:"read_at"`
 	CreatedAt   time.Time  `json:"created_at" db:"created_at"`
 	AuthorName  string     `json:"author_name" db:"author_name"`
 	SubjectName string     `json:"subject_name,omitempty" db:"subject_name"`

@@ -70,17 +70,21 @@ type UpdateBookInput struct {
 }
 
 type ReadingAssignment struct {
-	ID          int                      `json:"id" db:"id"`
-	Title       string                   `json:"title" db:"title"`
-	TeacherID   int                      `json:"teacher_id" db:"teacher_id"`
-	TeacherName string                   `json:"teacher_name,omitempty"`
-	StartDate   string                   `json:"start_date" db:"start_date"`
-	EndDate     string                   `json:"end_date" db:"end_date"`
-	Description string                   `json:"description" db:"description"`
-	Books       []Book                   `json:"books,omitempty"`
-	Students    []StudentReadingProgress `json:"students,omitempty"`
-	IsDeleted   bool                     `json:"is_deleted" db:"is_deleted"`
-	CreatedAt   time.Time                `json:"created_at" db:"created_at"`
+	ID             int                      `json:"id" db:"id"`
+	Title          string                   `json:"title" db:"title"`
+	TeacherID      int                      `json:"teacher_id" db:"teacher_id"`
+	TeacherName    string                   `json:"teacher_name,omitempty"`
+	StartDate      string                   `json:"start_date" db:"start_date"`
+	EndDate        string                   `json:"end_date" db:"end_date"`
+	Description    string                   `json:"description" db:"description"`
+	Books          []Book                   `json:"books,omitempty"`
+	Students       []StudentReadingProgress `json:"students,omitempty"`
+	TotalStudents  int                      `json:"total_students"`
+	CompletedCount int                      `json:"completed_count"`
+	AvgGrade       *float64                 `json:"avg_grade,omitempty"`
+	ClassNames     []string                 `json:"class_names,omitempty"`
+	IsDeleted      bool                     `json:"is_deleted" db:"is_deleted"`
+	CreatedAt      time.Time                `json:"created_at" db:"created_at"`
 }
 
 type CreateReadingAssignmentInput struct {

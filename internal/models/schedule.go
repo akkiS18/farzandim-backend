@@ -8,6 +8,7 @@ type ClassSchedule struct {
 	DayOfWeek    int        `json:"day_of_week" db:"day_of_week"`
 	LessonNumber int        `json:"lesson_number" db:"lesson_number"`
 	SubjectID    int        `json:"subject_id" db:"subject_id"`
+	Room         *string    `json:"room,omitempty" db:"room"`
 	StartDate    time.Time  `json:"start_date" db:"start_date"`
 	EndDate      time.Time  `json:"end_date" db:"end_date"`
 	IsDeleted    bool       `json:"is_deleted" db:"is_deleted"`
@@ -23,6 +24,12 @@ type ClassScheduleResponse struct {
 	LessonNumber int    `json:"lesson_number"`
 	SubjectID    int    `json:"subject_id"`
 	SubjectName  string `json:"subject_name"`
+	Room         string `json:"room,omitempty"`
+	TeacherID    *int   `json:"teacher_id,omitempty"`
+	TeacherName  string `json:"teacher_name,omitempty"`
+	StartTime    string `json:"start_time,omitempty"`
+	EndTime      string `json:"end_time,omitempty"`
+	CanEdit      bool   `json:"can_edit"`
 	StartDate    string `json:"start_date"`
 	EndDate      string `json:"end_date"`
 	TopicName    string `json:"topic_name,omitempty"`
@@ -37,14 +44,22 @@ type SaveScheduleRequest struct {
 }
 
 type ScheduleLessonInput struct {
-	DayOfWeek    int `json:"day_of_week" binding:"required,min=1,max=6"`
-	LessonNumber int `json:"lesson_number" binding:"required,min=1,max=10"`
-	SubjectID    int `json:"subject_id" binding:"required"`
+	DayOfWeek    int    `json:"day_of_week" binding:"required,min=1,max=6"`
+	LessonNumber int    `json:"lesson_number" binding:"required,min=1,max=10"`
+	SubjectID    int    `json:"subject_id" binding:"required"`
+	Room         string `json:"room"`
+}
+
+type BellTimeItem struct {
+	LessonNumber int    `json:"lesson_number" binding:"required,min=1,max=12"`
+	StartTime    string `json:"start_time" binding:"required"`
+	EndTime      string `json:"end_time" binding:"required"`
 }
 
 type TeacherTodayLessonItem struct {
 	LessonNumber        int    `json:"lesson_number"`
 	Time                string `json:"time"`
+	Room                string `json:"room,omitempty"`
 	ClassID             int    `json:"class_id"`
 	ClassName           string `json:"class_name"`
 	SubjectID           int    `json:"subject_id"`

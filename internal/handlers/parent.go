@@ -1,8 +1,10 @@
 package handlers
 
 import (
+	"crypto/rand"
 	"database/sql"
 	"fmt"
+	"math/big"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -30,7 +32,7 @@ type CreateParentRequest struct {
 	Passport     *string `json:"passport"`
 	Phone        string  `json:"phone"`
 	Email        *string `json:"email"`
-	Password     string  `json:"password" binding:"required"`
+	Password     string  `json:"password"`
 	RelationType *string `json:"relation_type"`
 }
 
@@ -107,6 +109,12 @@ func (h *ParentHandler) CreateAndLinkParent(c *gin.Context) {
 		relType = strings.TrimSpace(*req.RelationType)
 	}
 
+	passwordlessInvite := strings.TrimSpace(req.Password) == ""
+	effectivePassword := req.Password
+	if passwordlessInvite {
+		effectivePassword = generateAccessCode6() + generateAccessCode6()
+	}
+
 	res, err := parentSvc.CreateOrLinkParent(tx, services.ParentInput{
 		FirstName:    req.FirstName,
 		LastName:     req.LastName,
@@ -114,7 +122,7 @@ func (h *ParentHandler) CreateAndLinkParent(c *gin.Context) {
 		Passport:     req.Passport,
 		Phone:        req.Phone,
 		Email:        req.Email,
-		Password:     req.Password,
+		Password:     effectivePassword,
 		RelationType: relType,
 		StudentID:    &actualStudentID,
 	})
@@ -148,16 +156,37 @@ func (h *ParentHandler) CreateAndLinkParent(c *gin.Context) {
 		},
 	})
 
+	var generatedCode *string
+	var expiresAt *time.Time
+	if res.IsNewUser || passwordlessInvite {
+		code := generateAccessCode6()
+		exp := time.Now().Add(7 * 24 * time.Hour)
+		_, _ = tx.Exec(`UPDATE parent_access_codes SET is_used = true WHERE parent_id = $1 AND is_used = false`, res.ParentID)
+		_, codeErr := tx.Exec(`
+			INSERT INTO parent_access_codes (student_id, parent_id, parent_phone, code, is_used, expires_at)
+			VALUES ($1, $2, $3, $4, false, $5)
+		`, actualStudentID, res.ParentID, utils.NormalizePhone(req.Phone), code, exp)
+		if codeErr == nil {
+			generatedCode = &code
+			expiresAt = &exp
+		}
+	}
+
 	if err := tx.Commit(); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to save link transaction"})
 		return
 	}
 
-	c.JSON(http.StatusCreated, gin.H{
+	resp := gin.H{
 		"message":     "Ota-ona muvaffaqiyatli bog'landi",
 		"parent_id":   res.ParentID,
 		"is_new_user": res.IsNewUser,
-	})
+	}
+	if generatedCode != nil {
+		resp["access_code"] = *generatedCode
+		resp["expires_at"] = expiresAt
+	}
+	c.JSON(http.StatusCreated, resp)
 }
 
 // ListStudentParents fetches all parents linked to a specific student
@@ -1068,4 +1097,163 @@ func (h *ParentHandler) ResolveParentConflict(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{"message": "Ota-ona ma'lumotlari muvaffaqiyatli yangilandi!"})
+}
+
+const accessCodeAlphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+
+func generateAccessCode6() string {
+	b := make([]byte, 6)
+	max := big.NewInt(int64(len(accessCodeAlphabet)))
+	for i := 0; i < 6; i++ {
+		n, err := rand.Int(rand.Reader, max)
+		if err != nil {
+			b[i] = accessCodeAlphabet[i%len(accessCodeAlphabet)]
+		} else {
+			b[i] = accessCodeAlphabet[n.Int64()]
+		}
+	}
+	return string(b)
+}
+
+func (h *ParentHandler) authorizeParentAccessCodeActor(c *gin.Context, dbConn *sql.DB, parentID int) bool {
+	userRoleVal, _ := c.Get("role")
+	userRole, _ := userRoleVal.(string)
+	if userRole == "ADMIN" {
+		return true
+	}
+	if userRole != "MAIN_TEACHER" && userRole != "SUBJECT_TEACHER" {
+		return false
+	}
+	userIDVal, _ := c.Get("userID")
+	currentUserID, _ := strconv.Atoi(fmt.Sprintf("%v", userIDVal))
+	var allowed bool
+	err := dbConn.QueryRow(`
+		SELECT EXISTS(
+			SELECT 1
+			FROM student_parents sp
+			JOIN students s ON s.id = sp.student_id AND s.is_deleted = false
+			JOIN class_teachers ct ON ct.class_id = s.class_id AND ct.teacher_id = $2 AND ct.is_main_teacher = true AND ct.is_deleted = false
+			WHERE sp.parent_id = $1
+		)
+	`, parentID, currentUserID).Scan(&allowed)
+	return err == nil && allowed
+}
+
+// GenerateParentAccessCode creates (or rotates) a 6-character login invite code for a parent.
+func (h *ParentHandler) GenerateParentAccessCode(c *gin.Context) {
+	parentID, err := strconv.Atoi(c.Param("parent_id"))
+	if err != nil || parentID <= 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Noto'g'ri ota-ona ID"})
+		return
+	}
+	dbConn := c.MustGet("tenantDB").(*sql.DB)
+
+	if !h.authorizeParentAccessCodeActor(c, dbConn, parentID) {
+		c.JSON(http.StatusForbidden, gin.H{"error": "Ruxsat berilmagan: faqat admin yoki sinf rahbari kod yarata oladi"})
+		return
+	}
+
+	var firstName, lastName string
+	var phoneNull sql.NullString
+	err = dbConn.QueryRow(`
+		SELECT u.first_name, u.last_name, u.phone
+		FROM users u
+		JOIN roles r ON r.id = u.role_id
+		WHERE u.id = $1 AND r.name = 'PARENT' AND u.is_deleted = false
+	`, parentID).Scan(&firstName, &lastName, &phoneNull)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Ota-ona topilmadi"})
+		return
+	}
+
+	var primaryStudentID sql.NullInt64
+	_ = dbConn.QueryRow(`
+		SELECT sp.student_id
+		FROM student_parents sp
+		JOIN students s ON s.id = sp.student_id AND s.is_deleted = false
+		WHERE sp.parent_id = $1
+		ORDER BY sp.created_at ASC LIMIT 1
+	`, parentID).Scan(&primaryStudentID)
+
+	tx, err := dbConn.Begin()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Tranzaksiya xatoligi"})
+		return
+	}
+	defer tx.Rollback()
+
+	_, _ = tx.Exec(`UPDATE parent_access_codes SET is_used = true WHERE parent_id = $1 AND is_used = false`, parentID)
+
+	code := generateAccessCode6()
+	expiresAt := time.Now().Add(7 * 24 * time.Hour)
+	var stuArg interface{}
+	if primaryStudentID.Valid {
+		stuArg = primaryStudentID.Int64
+	}
+	_, err = tx.Exec(`
+		INSERT INTO parent_access_codes (student_id, parent_id, parent_phone, code, is_used, expires_at)
+		VALUES ($1, $2, $3, $4, false, $5)
+	`, stuArg, parentID, phoneNull.String, code, expiresAt)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Kirish kodi yaratishda xatolik", "details": err.Error()})
+		return
+	}
+
+	if err := tx.Commit(); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Kodni saqlashda xatolik"})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"parent_id":   parentID,
+		"parent_name": strings.TrimSpace(firstName + " " + lastName),
+		"phone":       phoneNull.String,
+		"code":        code,
+		"expires_at":  expiresAt,
+		"active":      true,
+	})
+}
+
+// GetParentAccessCode returns the current active (unused, unexpired) access code for a parent.
+func (h *ParentHandler) GetParentAccessCode(c *gin.Context) {
+	parentID, err := strconv.Atoi(c.Param("parent_id"))
+	if err != nil || parentID <= 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Noto'g'ri ota-ona ID"})
+		return
+	}
+	dbConn := c.MustGet("tenantDB").(*sql.DB)
+
+	if !h.authorizeParentAccessCodeActor(c, dbConn, parentID) {
+		c.JSON(http.StatusForbidden, gin.H{"error": "Ruxsat berilmagan"})
+		return
+	}
+
+	var code string
+	var expiresAt, createdAt time.Time
+	err = dbConn.QueryRow(`
+		SELECT code, expires_at, created_at
+		FROM parent_access_codes
+		WHERE parent_id = $1 AND is_used = false AND expires_at > NOW()
+		ORDER BY created_at DESC
+		LIMIT 1
+	`, parentID).Scan(&code, &expiresAt, &createdAt)
+	if err == sql.ErrNoRows {
+		c.JSON(http.StatusOK, gin.H{
+			"parent_id": parentID,
+			"active":    false,
+		})
+		return
+	}
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Kodni olishda xatolik", "details": err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"parent_id":  parentID,
+		"active":     true,
+		"code":       code,
+		"expires_at": expiresAt,
+		"created_at": createdAt,
+	})
 }

@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/farzandim/backend/internal/audit"
@@ -18,6 +19,85 @@ import (
 	"github.com/google/uuid"
 	"golang.org/x/crypto/bcrypt"
 )
+
+const (
+	maxLoginAttempts = 5
+	loginLockWindow  = 15 * time.Minute
+)
+
+type loginAttemptState struct {
+	failures    int
+	lockedUntil time.Time
+	lastFailed  time.Time
+}
+
+type loginAttemptTracker struct {
+	mu       sync.Mutex
+	attempts map[string]*loginAttemptState
+}
+
+var loginAttempts = &loginAttemptTracker{
+	attempts: make(map[string]*loginAttemptState),
+}
+
+func (t *loginAttemptTracker) checkBlocked(key string) (int, bool) {
+	if key == "" {
+		return 0, false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	state, ok := t.attempts[key]
+	if !ok {
+		return 0, false
+	}
+	now := time.Now()
+	if !state.lockedUntil.IsZero() {
+		if now.Before(state.lockedUntil) {
+			secs := int(state.lockedUntil.Sub(now).Seconds())
+			if secs < 1 {
+				secs = 1
+			}
+			return secs, true
+		}
+		// Lock expired: clear state
+		delete(t.attempts, key)
+		return 0, false
+	}
+	if !state.lastFailed.IsZero() && now.Sub(state.lastFailed) > loginLockWindow {
+		delete(t.attempts, key)
+	}
+	return 0, false
+}
+
+func (t *loginAttemptTracker) recordFailure(key string) (remaining int, lockedSeconds int) {
+	if key == "" {
+		return maxLoginAttempts, 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	now := time.Now()
+	state, ok := t.attempts[key]
+	if !ok || (!state.lastFailed.IsZero() && now.Sub(state.lastFailed) > loginLockWindow) {
+		state = &loginAttemptState{}
+		t.attempts[key] = state
+	}
+	state.failures++
+	state.lastFailed = now
+	if state.failures >= maxLoginAttempts {
+		state.lockedUntil = now.Add(loginLockWindow)
+		return 0, int(loginLockWindow.Seconds())
+	}
+	return maxLoginAttempts - state.failures, 0
+}
+
+func (t *loginAttemptTracker) reset(key string) {
+	if key == "" {
+		return
+	}
+	t.mu.Lock()
+	delete(t.attempts, key)
+	t.mu.Unlock()
+}
 
 var bcryptSemaphore chan struct{}
 
@@ -395,6 +475,22 @@ func (h *AuthHandler) LoginTenantUser(c *gin.Context) {
 		return
 	}
 
+	attemptIdentifier := docNoClean
+	if attemptIdentifier == "" {
+		attemptIdentifier = utils.NormalizePhone(phoneClean)
+	}
+	attemptKey := schoolID + ":" + attemptIdentifier
+	if lockedSecs, blocked := loginAttempts.checkBlocked(attemptKey); blocked {
+		c.JSON(http.StatusTooManyRequests, gin.H{
+			"error":                "Juda ko'p noto'g'ri urinishlar. Birozdan so'ng qayta urinib ko'ring",
+			"error_code":           "TOO_MANY_ATTEMPTS",
+			"remaining_attempts":   0,
+			"max_attempts":         maxLoginAttempts,
+			"locked_until_seconds": lockedSecs,
+		})
+		return
+	}
+
 	bcryptSemaphore <- struct{}{}
 	err = bcrypt.CompareHashAndPassword([]byte(passwordHash), []byte(req.Password))
 	<-bcryptSemaphore
@@ -412,12 +508,27 @@ func (h *AuthHandler) LoginTenantUser(c *gin.Context) {
 	}
 
 	if err != nil {
+		remaining, lockedSecs := loginAttempts.recordFailure(attemptKey)
+		if lockedSecs > 0 {
+			c.JSON(http.StatusTooManyRequests, gin.H{
+				"error":                "Juda ko'p noto'g'ri urinishlar. 15 daqiqadan so'ng qayta urinib ko'ring",
+				"error_code":           "TOO_MANY_ATTEMPTS",
+				"remaining_attempts":   0,
+				"max_attempts":         maxLoginAttempts,
+				"locked_until_seconds": lockedSecs,
+			})
+			return
+		}
 		c.JSON(http.StatusBadRequest, gin.H{
-			"error":      "Kiritilgan parol noto'g'ri",
-			"error_code": "INVALID_PASSWORD",
+			"error":              "Kiritilgan parol noto'g'ri",
+			"error_code":         "INVALID_PASSWORD",
+			"remaining_attempts": remaining,
+			"max_attempts":       maxLoginAttempts,
 		})
 		return
 	}
+
+	loginAttempts.reset(attemptKey)
 
 	// Generate tenant user JWT tokens (Access: 24h, Refresh: 365d)
 	token, err := h.generateJWT(strconv.Itoa(userID), roleName, schoolID, "access", 24*time.Hour)
@@ -596,4 +707,282 @@ func (h *AuthHandler) LogoutSuperAdmin(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"message": "All super-admin sessions revoked"})
+}
+
+type VerifyParentAccessCodeRequest struct {
+	Code string `json:"code" binding:"required"`
+}
+
+type RedeemParentAccessCodeRequest struct {
+	Code     string `json:"code" binding:"required"`
+	Password string `json:"password" binding:"required"`
+	Phone    string `json:"phone"`
+}
+
+type resolvedParentCode struct {
+	CodeID     int
+	ParentID   int
+	ExpiresAt  time.Time
+	FirstName  string
+	LastName   string
+	Phone      string
+	Passport   string
+	SchoolID   string
+	TenantDB   *sql.DB
+}
+
+func (h *AuthHandler) findParentAccessCode(c *gin.Context, rawCode string) (*resolvedParentCode, error) {
+	code := strings.ToUpper(strings.TrimSpace(rawCode))
+	if code == "" {
+		return nil, sql.ErrNoRows
+	}
+
+	queryCodeInTenant := func(schoolID string, tdb *sql.DB) (*resolvedParentCode, error) {
+		var res resolvedParentCode
+		var parentIDNull, studentIDNull sql.NullInt64
+		var phoneNull, passportNull sql.NullString
+		err := tdb.QueryRow(`
+			SELECT pac.id, pac.parent_id, pac.student_id, pac.expires_at
+			FROM parent_access_codes pac
+			WHERE UPPER(TRIM(pac.code)) = $1
+			  AND pac.is_used = false
+			  AND pac.expires_at > NOW()
+			ORDER BY pac.created_at DESC
+			LIMIT 1
+		`, code).Scan(&res.CodeID, &parentIDNull, &studentIDNull, &res.ExpiresAt)
+		if err != nil {
+			return nil, err
+		}
+
+		parentID := 0
+		if parentIDNull.Valid && parentIDNull.Int64 > 0 {
+			parentID = int(parentIDNull.Int64)
+		} else if studentIDNull.Valid && studentIDNull.Int64 > 0 {
+			// Legacy fallback: find primary parent linked to student
+			_ = tdb.QueryRow(`
+				SELECT sp.parent_id FROM student_parents sp
+				JOIN users u ON u.id = sp.parent_id
+				WHERE sp.student_id = $1 AND u.is_deleted = false
+				ORDER BY sp.created_at ASC LIMIT 1
+			`, studentIDNull.Int64).Scan(&parentID)
+		}
+		if parentID == 0 {
+			return nil, sql.ErrNoRows
+		}
+
+		err = tdb.QueryRow(`
+			SELECT u.first_name, u.last_name, u.phone, u.passport
+			FROM users u
+			JOIN roles r ON u.role_id = r.id
+			WHERE u.id = $1 AND r.name = 'PARENT' AND u.is_deleted = false
+		`, parentID).Scan(&res.FirstName, &res.LastName, &phoneNull, &passportNull)
+		if err != nil {
+			return nil, err
+		}
+		res.ParentID = parentID
+		res.Phone = phoneNull.String
+		res.Passport = passportNull.String
+		res.SchoolID = schoolID
+		res.TenantDB = tdb
+		return &res, nil
+	}
+
+	if tdbVal, ok := c.Get("tenantDB"); ok {
+		if sidVal, ok2 := c.Get("schoolID"); ok2 {
+			if found, err := queryCodeInTenant(sidVal.(string), tdbVal.(*sql.DB)); err == nil {
+				return found, nil
+			}
+		}
+	}
+
+	if db.CentralDB != nil {
+		rows, err := db.CentralDB.Query("SELECT id FROM schools WHERE is_deleted = false")
+		if err == nil {
+			defer rows.Close()
+			for rows.Next() {
+				var sid string
+				if rows.Scan(&sid) == nil && sid != "" {
+					if tdb, err := db.TenantConnManager.GetTenantDB(sid); err == nil {
+						if found, ferr := queryCodeInTenant(sid, tdb); ferr == nil {
+							return found, nil
+						}
+					}
+				}
+			}
+		}
+	}
+
+	return nil, sql.ErrNoRows
+}
+
+// VerifyParentAccessCode validates a 6-character parent invite code and returns parent + children preview.
+func (h *AuthHandler) VerifyParentAccessCode(c *gin.Context) {
+	var req VerifyParentAccessCodeRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Kirish kodi kiritilishi shart"})
+		return
+	}
+
+	resolved, err := h.findParentAccessCode(c, req.Code)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{
+			"error":      "Kod noto'g'ri, ishlatilgan yoki muddati tugagan",
+			"error_code": "INVALID_OR_EXPIRED_CODE",
+		})
+		return
+	}
+
+	type childPreview struct {
+		ID        int    `json:"id"`
+		FullName  string `json:"full_name"`
+		ClassName string `json:"class_name"`
+	}
+	children := []childPreview{}
+	cRows, err := resolved.TenantDB.Query(`
+		SELECT s.id, TRIM(u.first_name || ' ' || u.last_name), COALESCE(c.name, '')
+		FROM student_parents sp
+		JOIN students s ON s.id = sp.student_id AND s.is_deleted = false
+		JOIN users u ON u.id = s.user_id AND u.is_deleted = false
+		LEFT JOIN classes c ON c.id = s.class_id AND c.is_deleted = false
+		WHERE sp.parent_id = $1
+		ORDER BY u.first_name, u.last_name
+	`, resolved.ParentID)
+	if err == nil {
+		defer cRows.Close()
+		for cRows.Next() {
+			var ch childPreview
+			if cRows.Scan(&ch.ID, &ch.FullName, &ch.ClassName) == nil {
+				children = append(children, ch)
+			}
+		}
+	}
+
+	schoolName, schoolSubdomain := db.FindSchoolMetaByID(resolved.SchoolID)
+	c.JSON(http.StatusOK, gin.H{
+		"valid":            true,
+		"parent_id":        resolved.ParentID,
+		"first_name":       resolved.FirstName,
+		"last_name":        resolved.LastName,
+		"full_name":        strings.TrimSpace(resolved.FirstName + " " + resolved.LastName),
+		"phone":            resolved.Phone,
+		"passport":         resolved.Passport,
+		"school_id":        resolved.SchoolID,
+		"school_name":      schoolName,
+		"school_subdomain": schoolSubdomain,
+		"expires_at":       resolved.ExpiresAt,
+		"children":         children,
+	})
+}
+
+// RedeemParentAccessCode sets the parent's password, marks the code used, and issues JWT tokens.
+func (h *AuthHandler) RedeemParentAccessCode(c *gin.Context) {
+	var req RedeemParentAccessCodeRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Kod va yangi parol kiritilishi shart"})
+		return
+	}
+	if len(strings.TrimSpace(req.Password)) < 4 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Parol kamida 4 ta belgidan iborat bo'lishi kerak"})
+		return
+	}
+
+	resolved, err := h.findParentAccessCode(c, req.Code)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{
+			"error":      "Kod noto'g'ri, ishlatilgan yoki muddati tugagan",
+			"error_code": "INVALID_OR_EXPIRED_CODE",
+		})
+		return
+	}
+
+	bcryptSemaphore <- struct{}{}
+	hashBytes, hashErr := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
+	<-bcryptSemaphore
+	if hashErr != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Parolni xeshlashda xatolik"})
+		return
+	}
+
+	tx, err := resolved.TenantDB.Begin()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Tranzaksiya boshlashda xatolik"})
+		return
+	}
+	defer tx.Rollback()
+
+	res, err := tx.Exec(`
+		UPDATE parent_access_codes
+		SET is_used = true, used_at = NOW()
+		WHERE id = $1 AND is_used = false AND expires_at > NOW()
+	`, resolved.CodeID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Kodni tasdiqlashda xatolik"})
+		return
+	}
+	if aff, _ := res.RowsAffected(); aff == 0 {
+		c.JSON(http.StatusConflict, gin.H{"error": "Kod allaqachon ishlatilgan yoki muddati tugagan"})
+		return
+	}
+
+	phoneToSet := strings.TrimSpace(req.Phone)
+	if phoneToSet != "" && strings.TrimSpace(resolved.Phone) == "" {
+		norm := utils.NormalizePhone(phoneToSet)
+		_, err = tx.Exec(`
+			UPDATE users SET password_hash = $1, password_reset_required = false, phone = $2, updated_at = NOW()
+			WHERE id = $3 AND is_deleted = false
+		`, string(hashBytes), norm, resolved.ParentID)
+		resolved.Phone = norm
+	} else {
+		_, err = tx.Exec(`
+			UPDATE users SET password_hash = $1, password_reset_required = false, updated_at = NOW()
+			WHERE id = $2 AND is_deleted = false
+		`, string(hashBytes), resolved.ParentID)
+	}
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Parolni saqlashda xatolik"})
+		return
+	}
+
+	if err := tx.Commit(); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "O'zgarishlarni saqlashda xatolik"})
+		return
+	}
+
+	token, err := h.generateJWT(strconv.Itoa(resolved.ParentID), "PARENT", resolved.SchoolID, "access", 24*time.Hour)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to issue auth token"})
+		return
+	}
+	refreshToken, err := h.generateJWT(strconv.Itoa(resolved.ParentID), "PARENT", resolved.SchoolID, "refresh", 365*24*time.Hour)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to issue refresh token"})
+		return
+	}
+
+	schoolName, schoolSubdomain := db.FindSchoolMetaByID(resolved.SchoolID)
+	var passportPtr *string
+	if resolved.Passport != "" {
+		passportPtr = &resolved.Passport
+	}
+	var phonePtr *string
+	if resolved.Phone != "" {
+		phonePtr = &resolved.Phone
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"token":         token,
+		"refresh_token": refreshToken,
+		"user": gin.H{
+			"id":                      resolved.ParentID,
+			"first_name":              resolved.FirstName,
+			"last_name":               resolved.LastName,
+			"role":                    "PARENT",
+			"school_id":               resolved.SchoolID,
+			"school_name":             schoolName,
+			"school_subdomain":        schoolSubdomain,
+			"passport":                passportPtr,
+			"phone":                   phonePtr,
+			"password_reset_required": false,
+		},
+	})
 }

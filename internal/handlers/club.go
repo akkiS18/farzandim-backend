@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/farzandim/backend/internal/audit"
@@ -42,10 +43,10 @@ func (h *ClubHandler) CreateClub(c *gin.Context) {
 	// Insert club
 	var clubID int
 	err = tx.QueryRow(`
-		INSERT INTO clubs (name, subject_id, teacher_id, allowed_class_levels)
-		VALUES ($1, $2, $3, $4)
+		INSERT INTO clubs (name, subject_id, teacher_id, room, allowed_class_levels)
+		VALUES ($1, $2, $3, NULLIF(TRIM($4), ''), $5)
 		RETURNING id
-	`, req.Name, req.SubjectID, userID, pq.Int64Array(req.AllowedClassLevels)).Scan(&clubID)
+	`, req.Name, req.SubjectID, userID, req.Room, pq.Int64Array(req.AllowedClassLevels)).Scan(&clubID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "To'garak yaratishda xatolik: " + err.Error()})
 		return
@@ -98,6 +99,9 @@ func (h *ClubHandler) GetClubs(c *gin.Context) {
 	query := `
 		SELECT c.id, c.name, c.subject_id, s.name as subject_name,
 		       c.teacher_id, u.first_name || ' ' || u.last_name as teacher_name,
+		       COALESCE(c.room, '') as room,
+		       (SELECT COUNT(*)::int FROM club_students cs WHERE cs.club_id = c.id AND cs.status = 'APPROVED') as students_count,
+		       EXISTS(SELECT 1 FROM club_grades cg WHERE cg.club_id = c.id AND cg.lesson_date = CURRENT_DATE) as graded_today,
 		       c.allowed_class_levels, c.created_at, c.updated_at
 		FROM clubs c
 		JOIN subjects s ON c.subject_id = s.id
@@ -143,6 +147,9 @@ func (h *ClubHandler) GetClubs(c *gin.Context) {
 		query = `
 			SELECT c.id, c.name, c.subject_id, s.name as subject_name,
 			       c.teacher_id, u.first_name || ' ' || u.last_name as teacher_name,
+			       COALESCE(c.room, '') as room,
+			       (SELECT COUNT(*)::int FROM club_students cs2 WHERE cs2.club_id = c.id AND cs2.status = 'APPROVED') as students_count,
+			       EXISTS(SELECT 1 FROM club_grades cg WHERE cg.club_id = c.id AND cg.lesson_date = CURRENT_DATE) as graded_today,
 			       c.allowed_class_levels, c.created_at, c.updated_at
 			FROM clubs c
 			JOIN subjects s ON c.subject_id = s.id
@@ -166,8 +173,8 @@ func (h *ClubHandler) GetClubs(c *gin.Context) {
 		var club models.Club
 		err := rows.Scan(
 			&club.ID, &club.Name, &club.SubjectID, &club.SubjectName,
-			&club.TeacherID, &club.TeacherName, &club.AllowedClassLevels,
-			&club.CreatedAt, &club.UpdatedAt,
+			&club.TeacherID, &club.TeacherName, &club.Room, &club.StudentsCount, &club.GradedToday,
+			&club.AllowedClassLevels, &club.CreatedAt, &club.UpdatedAt,
 		)
 		if err == nil {
 			// Fetch schedules for each club
@@ -614,9 +621,9 @@ func (h *ClubHandler) UpdateClub(c *gin.Context) {
 
 	_, err = tx.Exec(`
 		UPDATE clubs
-		SET name = $1, subject_id = $2, allowed_class_levels = $3, updated_at = NOW()
-		WHERE id = $4 AND is_deleted = false
-	`, req.Name, req.SubjectID, pq.Int64Array(req.AllowedClassLevels), clubID)
+		SET name = $1, subject_id = $2, room = NULLIF(TRIM($3), ''), allowed_class_levels = $4, updated_at = NOW()
+		WHERE id = $5 AND is_deleted = false
+	`, req.Name, req.SubjectID, req.Room, pq.Int64Array(req.AllowedClassLevels), clubID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "To'garakni yangilashda xatolik: " + err.Error()})
 		return
@@ -766,6 +773,20 @@ func (h *ClubHandler) SaveClubGradesBatch(c *gin.Context) {
 		_, err = tx.Exec(query, clubID, targetStudentID, req.LessonDate, att, g.ScoreValue, g.Feedback, userID)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Baholarni saqlashda xatolik: " + err.Error()})
+			return
+		}
+	}
+
+	if trimmedTopic := strings.TrimSpace(req.Topic); trimmedTopic != "" {
+		_, err = tx.Exec(`
+			INSERT INTO club_lesson_topics (club_id, lesson_date, topic, updated_at)
+			VALUES ($1, $2, $3, NOW())
+			ON CONFLICT (club_id, lesson_date) DO UPDATE SET
+			  topic = EXCLUDED.topic,
+			  updated_at = NOW()
+		`, clubID, req.LessonDate, trimmedTopic)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "To'garak mavzusini saqlashda xatolik: " + err.Error()})
 			return
 		}
 	}
@@ -959,7 +980,7 @@ func (h *ClubHandler) GetClubGradeHistory(c *gin.Context) {
 		JOIN students s ON cg.student_id = s.id
 		JOIN users u ON s.user_id = u.id
 		LEFT JOIN classes cls ON s.class_id = cls.id
-		WHERE cg.club_id = $1 AND cg.is_deleted = false AND s.is_deleted = false AND u.is_deleted = false
+		WHERE cg.club_id = $1 AND s.is_deleted = false AND u.is_deleted = false
 		ORDER BY cg.lesson_date DESC, u.first_name ASC
 	`, clubID)
 
@@ -1039,5 +1060,36 @@ func resolveStudentIDTx(tx *sql.Tx, idInput int) (int, error) {
 		return 0, err
 	}
 	return realStudentID, nil
+}
+
+// GetClubTopicByDate returns the lesson topic saved for a club on a given date (YYYY-MM-DD).
+func (h *ClubHandler) GetClubTopicByDate(c *gin.Context) {
+	clubID, err := strconv.Atoi(c.Param("id"))
+	if err != nil || clubID <= 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Noto'g'ri to'garak ID"})
+		return
+	}
+	dateStr := strings.TrimSpace(c.Query("date"))
+	if dateStr == "" {
+		dateStr = time.Now().Format("2006-01-02")
+	}
+	if _, err := time.Parse("2006-01-02", dateStr); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Sana formati noto'g'ri (YYYY-MM-DD)"})
+		return
+	}
+
+	dbConn := c.MustGet("tenantDB").(*sql.DB)
+	var topic string
+	_ = dbConn.QueryRow(`
+		SELECT COALESCE(topic, '')
+		FROM club_lesson_topics
+		WHERE club_id = $1 AND lesson_date = $2::date
+	`, clubID, dateStr).Scan(&topic)
+
+	c.JSON(http.StatusOK, gin.H{
+		"club_id":     clubID,
+		"lesson_date": dateStr,
+		"topic":       topic,
+	})
 }
 

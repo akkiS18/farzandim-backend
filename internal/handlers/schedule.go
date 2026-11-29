@@ -32,6 +32,46 @@ func NewScheduleHandler() *ScheduleHandler {
 	return &ScheduleHandler{}
 }
 
+func loadBellTimesMap(dbConn *sql.DB) map[int][2]string {
+	res := make(map[int][2]string)
+	for i := 1; i <= 10; i++ {
+		res[i] = [2]string{fmt.Sprintf("%02d:30", 7+i), fmt.Sprintf("%02d:15", 8+i)}
+	}
+	rows, err := dbConn.Query("SELECT lesson_number, start_time, end_time FROM school_bell_times ORDER BY lesson_number")
+	if err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var ln int
+			var st, et string
+			if rows.Scan(&ln, &st, &et) == nil {
+				res[ln] = [2]string{st, et}
+			}
+		}
+	}
+	return res
+}
+
+func canEditClassSchedule(c *gin.Context, dbConn *sql.DB, classID int) bool {
+	roleVal, _ := c.Get("role")
+	userRole, _ := roleVal.(string)
+	if userRole == "ADMIN" {
+		return true
+	}
+	if userRole != "MAIN_TEACHER" {
+		return false
+	}
+	userIDVal, _ := c.Get("userID")
+	currentUserID, _ := strconv.Atoi(fmt.Sprintf("%v", userIDVal))
+	var isMain bool
+	err := dbConn.QueryRow(`
+		SELECT EXISTS(
+			SELECT 1 FROM class_teachers
+			WHERE class_id = $1 AND teacher_id = $2 AND is_main_teacher = true AND is_deleted = false
+		)
+	`, classID, currentUserID).Scan(&isMain)
+	return err == nil && isMain
+}
+
 // GetSchedule returns the active weekly schedule for a class (including daily overrides/exceptions)
 func (h *ScheduleHandler) GetSchedule(c *gin.Context) {
 	classIDStr := c.Param("id")
@@ -62,6 +102,9 @@ func (h *ScheduleHandler) GetSchedule(c *gin.Context) {
 	tenantDBVal, _ := c.Get("tenantDB")
 	dbConn := tenantDBVal.(*sql.DB)
 
+	canEdit := canEditClassSchedule(c, dbConn, classID)
+	bellMap := loadBellTimesMap(dbConn)
+
 	var list []models.ClassScheduleResponse
 
 	if startDateParam != "" {
@@ -72,9 +115,17 @@ func (h *ScheduleHandler) GetSchedule(c *gin.Context) {
 		}
 
 		query := `
-			SELECT cs.id, cs.class_id, cs.day_of_week, cs.lesson_number, cs.subject_id, s.name as subject_name, cs.start_date, cs.end_date
+			SELECT cs.id, cs.class_id, cs.day_of_week, cs.lesson_number, cs.subject_id, s.name as subject_name,
+			       COALESCE(cs.room, ''), ta.teacher_id, COALESCE(ta.teacher_name, ''), cs.start_date, cs.end_date
 			FROM class_schedules cs
 			JOIN subjects s ON cs.subject_id = s.id
+			LEFT JOIN LATERAL (
+				SELECT ct.teacher_id, TRIM(u.first_name || ' ' || u.last_name) as teacher_name
+				FROM class_teachers ct
+				JOIN users u ON u.id = ct.teacher_id AND u.is_deleted = false
+				WHERE ct.class_id = cs.class_id AND ct.subject_id = cs.subject_id AND ct.is_deleted = false
+				ORDER BY ct.is_main_teacher DESC, ct.id ASC LIMIT 1
+			) ta ON true
 			WHERE cs.class_id = $1 AND cs.is_deleted = false AND s.is_deleted = false
 			  AND cs.start_date = $2::date
 			ORDER BY cs.day_of_week, cs.lesson_number`
@@ -88,12 +139,22 @@ func (h *ScheduleHandler) GetSchedule(c *gin.Context) {
 		for rows.Next() {
 			var item models.ClassScheduleResponse
 			var startDate, endDate time.Time
-			err := rows.Scan(&item.ID, &item.ClassID, &item.DayOfWeek, &item.LessonNumber, &item.SubjectID, &item.SubjectName, &startDate, &endDate)
+			var tID sql.NullInt64
+			err := rows.Scan(&item.ID, &item.ClassID, &item.DayOfWeek, &item.LessonNumber, &item.SubjectID, &item.SubjectName, &item.Room, &tID, &item.TeacherName, &startDate, &endDate)
 			if err != nil {
 				rows.Close()
 				c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to parse schedule row", "details": err.Error()})
 				return
 			}
+			if tID.Valid {
+				idVal := int(tID.Int64)
+				item.TeacherID = &idVal
+			}
+			if bt, ok := bellMap[item.LessonNumber]; ok {
+				item.StartTime = bt[0]
+				item.EndTime = bt[1]
+			}
+			item.CanEdit = canEdit
 			item.StartDate = startDate.Format("2006-01-02")
 			item.EndDate = endDate.Format("2006-01-02")
 			list = append(list, item)
@@ -138,10 +199,18 @@ func (h *ScheduleHandler) GetSchedule(c *gin.Context) {
 		}
 
 		query := `
-			SELECT cs.id, cs.class_id, cs.day_of_week, cs.lesson_number, cs.subject_id, s.name as subject_name, cs.start_date, cs.end_date,
+			SELECT cs.id, cs.class_id, cs.day_of_week, cs.lesson_number, cs.subject_id, s.name as subject_name,
+			       COALESCE(cs.room, ''), ta.teacher_id, COALESCE(ta.teacher_name, ''), cs.start_date, cs.end_date,
 			       COALESCE(lp.topic_name, ''), COALESCE(lp.homework, '')
 			FROM class_schedules cs
 			JOIN subjects s ON cs.subject_id = s.id
+			LEFT JOIN LATERAL (
+				SELECT ct.teacher_id, TRIM(u.first_name || ' ' || u.last_name) as teacher_name
+				FROM class_teachers ct
+				JOIN users u ON u.id = ct.teacher_id AND u.is_deleted = false
+				WHERE ct.class_id = cs.class_id AND ct.subject_id = cs.subject_id AND ct.is_deleted = false
+				ORDER BY ct.is_main_teacher DESC, ct.id ASC LIMIT 1
+			) ta ON true
 			LEFT JOIN LATERAL (
 				SELECT lp.topic_name, lp.homework
 				FROM lesson_plans lp
@@ -172,12 +241,22 @@ func (h *ScheduleHandler) GetSchedule(c *gin.Context) {
 		for rows.Next() {
 			var item models.ClassScheduleResponse
 			var startDate, endDate time.Time
-			err := rows.Scan(&item.ID, &item.ClassID, &item.DayOfWeek, &item.LessonNumber, &item.SubjectID, &item.SubjectName, &startDate, &endDate, &item.TopicName, &item.Homework)
+			var tID sql.NullInt64
+			err := rows.Scan(&item.ID, &item.ClassID, &item.DayOfWeek, &item.LessonNumber, &item.SubjectID, &item.SubjectName, &item.Room, &tID, &item.TeacherName, &startDate, &endDate, &item.TopicName, &item.Homework)
 			if err != nil {
 				rows.Close()
 				c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to parse schedule row", "details": err.Error()})
 				return
 			}
+			if tID.Valid {
+				idVal := int(tID.Int64)
+				item.TeacherID = &idVal
+			}
+			if bt, ok := bellMap[item.LessonNumber]; ok {
+				item.StartTime = bt[0]
+				item.EndTime = bt[1]
+			}
+			item.CanEdit = canEdit
 			item.StartDate = startDate.Format("2006-01-02")
 			item.EndDate = endDate.Format("2006-01-02")
 			list = append(list, item)
@@ -187,9 +266,10 @@ func (h *ScheduleHandler) GetSchedule(c *gin.Context) {
 		if !rawMode {
 			// Fetch exceptions for this specific date
 			excRows, err := dbConn.Query(`
-				SELECT ce.id, ce.lesson_number, ce.subject_id, s.name as subject_name
+				SELECT ce.id, ce.lesson_number, ce.subject_id, s.name as subject_name, ce.teacher_id, COALESCE(TRIM(tu.first_name || ' ' || tu.last_name), '') as teacher_name
 				FROM class_schedule_exceptions ce
 				LEFT JOIN subjects s ON ce.subject_id = s.id
+				LEFT JOIN users tu ON ce.teacher_id = tu.id AND tu.is_deleted = false
 				WHERE ce.class_id = $1 AND ce.date = $2 AND ce.is_deleted = false
 			`, classID, parsedQueryDate)
 			if err == nil {
@@ -197,14 +277,17 @@ func (h *ScheduleHandler) GetSchedule(c *gin.Context) {
 					ID          int
 					SubjectID   *int
 					SubjectName *string
+					TeacherID   *int
+					TeacherName string
 				}
 				exceptions := make(map[int]excData)
 				for excRows.Next() {
 					var id, lessonNum int
-					var subID *int
+					var subID, tID *int
 					var subName *string
-					if errScan := excRows.Scan(&id, &lessonNum, &subID, &subName); errScan == nil {
-						exceptions[lessonNum] = excData{ID: id, SubjectID: subID, SubjectName: subName}
+					var tName string
+					if errScan := excRows.Scan(&id, &lessonNum, &subID, &subName, &tID, &tName); errScan == nil {
+						exceptions[lessonNum] = excData{ID: id, SubjectID: subID, SubjectName: subName, TeacherID: tID, TeacherName: tName}
 					}
 				}
 				excRows.Close()
@@ -226,6 +309,10 @@ func (h *ScheduleHandler) GetSchedule(c *gin.Context) {
 									list[i].SubjectName = *exc.SubjectName
 								}
 							}
+							if exc.TeacherID != nil {
+								list[i].TeacherID = exc.TeacherID
+								list[i].TeacherName = exc.TeacherName
+							}
 							delete(exceptions, item.LessonNumber)
 						}
 					}
@@ -241,6 +328,10 @@ func (h *ScheduleHandler) GetSchedule(c *gin.Context) {
 						if exc.SubjectName != nil {
 							subName = *exc.SubjectName
 						}
+						st, et := "", ""
+						if bt, ok := bellMap[lessonNum]; ok {
+							st, et = bt[0], bt[1]
+						}
 						list = append(list, models.ClassScheduleResponse{
 							ID:           exc.ID,
 							ClassID:      classID,
@@ -248,6 +339,11 @@ func (h *ScheduleHandler) GetSchedule(c *gin.Context) {
 							LessonNumber: lessonNum,
 							SubjectID:    *exc.SubjectID,
 							SubjectName:  subName,
+							TeacherID:    exc.TeacherID,
+							TeacherName:  exc.TeacherName,
+							StartTime:    st,
+							EndTime:      et,
+							CanEdit:      canEdit,
 							StartDate:    dateParam,
 							EndDate:      dateParam,
 						})
@@ -258,9 +354,17 @@ func (h *ScheduleHandler) GetSchedule(c *gin.Context) {
 	} else {
 		// When no date parameter is passed, return ALL non-deleted schedule records for this class across all periods
 		query := `
-			SELECT cs.id, cs.class_id, cs.day_of_week, cs.lesson_number, cs.subject_id, s.name as subject_name, cs.start_date, cs.end_date
+			SELECT cs.id, cs.class_id, cs.day_of_week, cs.lesson_number, cs.subject_id, s.name as subject_name,
+			       COALESCE(cs.room, ''), ta.teacher_id, COALESCE(ta.teacher_name, ''), cs.start_date, cs.end_date
 			FROM class_schedules cs
 			JOIN subjects s ON cs.subject_id = s.id
+			LEFT JOIN LATERAL (
+				SELECT ct.teacher_id, TRIM(u.first_name || ' ' || u.last_name) as teacher_name
+				FROM class_teachers ct
+				JOIN users u ON u.id = ct.teacher_id AND u.is_deleted = false
+				WHERE ct.class_id = cs.class_id AND ct.subject_id = cs.subject_id AND ct.is_deleted = false
+				ORDER BY ct.is_main_teacher DESC, ct.id ASC LIMIT 1
+			) ta ON true
 			WHERE cs.class_id = $1 AND cs.is_deleted = false AND s.is_deleted = false
 			ORDER BY cs.start_date ASC, cs.day_of_week, cs.lesson_number`
 		rows, err := dbConn.Query(query, classID)
@@ -273,12 +377,22 @@ func (h *ScheduleHandler) GetSchedule(c *gin.Context) {
 		for rows.Next() {
 			var item models.ClassScheduleResponse
 			var startDate, endDate time.Time
-			err := rows.Scan(&item.ID, &item.ClassID, &item.DayOfWeek, &item.LessonNumber, &item.SubjectID, &item.SubjectName, &startDate, &endDate)
+			var tID sql.NullInt64
+			err := rows.Scan(&item.ID, &item.ClassID, &item.DayOfWeek, &item.LessonNumber, &item.SubjectID, &item.SubjectName, &item.Room, &tID, &item.TeacherName, &startDate, &endDate)
 			if err != nil {
 				rows.Close()
 				c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to parse schedule row", "details": err.Error()})
 				return
 			}
+			if tID.Valid {
+				idVal := int(tID.Int64)
+				item.TeacherID = &idVal
+			}
+			if bt, ok := bellMap[item.LessonNumber]; ok {
+				item.StartTime = bt[0]
+				item.EndTime = bt[1]
+			}
+			item.CanEdit = canEdit
 			item.StartDate = startDate.Format("2006-01-02")
 			item.EndDate = endDate.Format("2006-01-02")
 			list = append(list, item)
@@ -444,14 +558,18 @@ func (h *ScheduleHandler) SaveSchedule(c *gin.Context) {
 	var newSchedules []models.ClassSchedule
 	for _, lesson := range req.Lessons {
 		var newCS models.ClassSchedule
+		var roomVal *string
+		if trimmedRoom := strings.TrimSpace(lesson.Room); trimmedRoom != "" {
+			roomVal = &trimmedRoom
+		}
 		err = tx.QueryRow(`
-			INSERT INTO class_schedules (class_id, day_of_week, lesson_number, subject_id, start_date, end_date)
-			VALUES ($1, $2, $3, $4, $5, $6)
+			INSERT INTO class_schedules (class_id, day_of_week, lesson_number, subject_id, room, start_date, end_date)
+			VALUES ($1, $2, $3, $4, $5, $6, $7)
 			ON CONFLICT (class_id, day_of_week, lesson_number, start_date) 
-			DO UPDATE SET subject_id = EXCLUDED.subject_id, end_date = EXCLUDED.end_date, is_deleted = false, deleted_at = NULL, updated_at = NOW()
-			RETURNING id, class_id, day_of_week, lesson_number, subject_id, start_date, end_date
-		`, classID, lesson.DayOfWeek, lesson.LessonNumber, lesson.SubjectID, startDate, endDate).Scan(
-			&newCS.ID, &newCS.ClassID, &newCS.DayOfWeek, &newCS.LessonNumber, &newCS.SubjectID, &newCS.StartDate, &newCS.EndDate,
+			DO UPDATE SET subject_id = EXCLUDED.subject_id, room = EXCLUDED.room, end_date = EXCLUDED.end_date, is_deleted = false, deleted_at = NULL, updated_at = NOW()
+			RETURNING id, class_id, day_of_week, lesson_number, subject_id, room, start_date, end_date
+		`, classID, lesson.DayOfWeek, lesson.LessonNumber, lesson.SubjectID, roomVal, startDate, endDate).Scan(
+			&newCS.ID, &newCS.ClassID, &newCS.DayOfWeek, &newCS.LessonNumber, &newCS.SubjectID, &newCS.Room, &newCS.StartDate, &newCS.EndDate,
 		)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to write schedule lesson", "details": err.Error()})
@@ -599,9 +717,12 @@ func (h *ScheduleHandler) ListScheduleExceptions(c *gin.Context) {
 	dbConn := tenantDBVal.(*sql.DB)
 
 	query := `
-		SELECT ce.id, ce.class_id, ce.date, ce.lesson_number, ce.subject_id, COALESCE(s.name, '') as subject_name, ce.is_deleted, ce.created_at
+		SELECT ce.id, ce.class_id, ce.date, ce.lesson_number, ce.subject_id, COALESCE(s.name, '') as subject_name,
+		       ce.teacher_id, COALESCE(TRIM(tu.first_name || ' ' || tu.last_name), '') as teacher_name,
+		       COALESCE(ce.reason, ''), ce.is_deleted, ce.created_at
 		FROM class_schedule_exceptions ce
 		LEFT JOIN subjects s ON ce.subject_id = s.id
+		LEFT JOIN users tu ON ce.teacher_id = tu.id AND tu.is_deleted = false
 		WHERE ce.class_id = $1
 		ORDER BY ce.date DESC, ce.lesson_number ASC`
 
@@ -617,7 +738,7 @@ func (h *ScheduleHandler) ListScheduleExceptions(c *gin.Context) {
 		var item models.ScheduleExceptionResponse
 		var overrideDate time.Time
 		var subName sql.NullString
-		err := rows.Scan(&item.ID, &item.ClassID, &overrideDate, &item.LessonNumber, &item.SubjectID, &subName, &item.IsDeleted, &item.CreatedAt)
+		err := rows.Scan(&item.ID, &item.ClassID, &overrideDate, &item.LessonNumber, &item.SubjectID, &subName, &item.TeacherID, &item.TeacherName, &item.Reason, &item.IsDeleted, &item.CreatedAt)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to parse exception history row", "details": err.Error()})
 			return
@@ -727,12 +848,16 @@ func (h *ScheduleHandler) SaveScheduleException(c *gin.Context) {
 
 	// Insert exception override record
 	var newException models.ScheduleException
+	var reasonPtr *string
+	if trimmedReason := strings.TrimSpace(req.Reason); trimmedReason != "" {
+		reasonPtr = &trimmedReason
+	}
 	err = tx.QueryRow(`
-		INSERT INTO class_schedule_exceptions (class_id, date, lesson_number, subject_id)
-		VALUES ($1, $2, $3, $4)
-		RETURNING id, class_id, date, lesson_number, subject_id, is_deleted, created_at, updated_at
-	`, classID, overrideDate, req.LessonNumber, req.SubjectID).Scan(
-		&newException.ID, &newException.ClassID, &newException.Date, &newException.LessonNumber, &newException.SubjectID, &newException.IsDeleted, &newException.CreatedAt, &newException.UpdatedAt,
+		INSERT INTO class_schedule_exceptions (class_id, date, lesson_number, subject_id, teacher_id, reason)
+		VALUES ($1, $2, $3, $4, $5, $6)
+		RETURNING id, class_id, date, lesson_number, subject_id, teacher_id, reason, is_deleted, created_at, updated_at
+	`, classID, overrideDate, req.LessonNumber, req.SubjectID, req.TeacherID, reasonPtr).Scan(
+		&newException.ID, &newException.ClassID, &newException.Date, &newException.LessonNumber, &newException.SubjectID, &newException.TeacherID, &newException.Reason, &newException.IsDeleted, &newException.CreatedAt, &newException.UpdatedAt,
 	)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to write schedule exception override", "details": err.Error()})
@@ -1569,7 +1694,7 @@ func (h *ScheduleHandler) GetTeacherTodayLessons(c *gin.Context) {
 
 	// 5. Query active schedules for these classes
 	schQuery := `
-		SELECT cs.id, cs.class_id, cl.name as class_name, cs.lesson_number, cs.subject_id, s.name as subject_name
+		SELECT cs.id, cs.class_id, cl.name as class_name, cs.lesson_number, cs.subject_id, s.name as subject_name, COALESCE(cs.room, '')
 		FROM class_schedules cs
 		JOIN classes cl ON cs.class_id = cl.id AND cl.is_deleted = false
 		JOIN subjects s ON cs.subject_id = s.id AND s.is_deleted = false
@@ -1597,12 +1722,13 @@ func (h *ScheduleHandler) GetTeacherTodayLessons(c *gin.Context) {
 		lessonNumber int
 		subjectID    int
 		subjectName  string
+		room         string
 	}
 	var scheduledLessons []rawLesson
 	for schRows.Next() {
 		var id int
 		var rl rawLesson
-		if err := schRows.Scan(&id, &rl.classID, &rl.className, &rl.lessonNumber, &rl.subjectID, &rl.subjectName); err == nil {
+		if err := schRows.Scan(&id, &rl.classID, &rl.className, &rl.lessonNumber, &rl.subjectID, &rl.subjectName, &rl.room); err == nil {
 			scheduledLessons = append(scheduledLessons, rl)
 		}
 	}
@@ -1729,6 +1855,7 @@ func (h *ScheduleHandler) GetTeacherTodayLessons(c *gin.Context) {
 	}
 
 	// 10. Assemble response items
+	bellMap := loadBellTimesMap(dbConn)
 	var lessonItems []models.TeacherTodayLessonItem
 	completedCount := 0
 
@@ -1744,9 +1871,15 @@ func (h *ScheduleHandler) GetTeacherTodayLessons(c *gin.Context) {
 			completedCount++
 		}
 
+		timeStr := formatLessonTime(fl.lessonNumber)
+		if bt, ok := bellMap[fl.lessonNumber]; ok {
+			timeStr = bt[0] + " - " + bt[1]
+		}
+
 		lessonItems = append(lessonItems, models.TeacherTodayLessonItem{
 			LessonNumber:        fl.lessonNumber,
-			Time:                formatLessonTime(fl.lessonNumber),
+			Time:                timeStr,
+			Room:                fl.room,
 			ClassID:             fl.classID,
 			ClassName:           fl.className,
 			SubjectID:           fl.subjectID,
@@ -1771,6 +1904,371 @@ func (h *ScheduleHandler) GetTeacherTodayLessons(c *gin.Context) {
 		PendingCount:   pendingCount,
 		CompletedCount: completedCount,
 		Lessons:        lessonItems,
+	})
+}
+
+// GetBellTimes returns the school's bell schedule ordered by lesson_number.
+func (h *ScheduleHandler) GetBellTimes(c *gin.Context) {
+	dbConn := c.MustGet("tenantDB").(*sql.DB)
+	bellMap := loadBellTimesMap(dbConn)
+	list := make([]models.BellTimeItem, 0, 8)
+	for i := 1; i <= 8; i++ {
+		bt := bellMap[i]
+		list = append(list, models.BellTimeItem{
+			LessonNumber: i,
+			StartTime:    bt[0],
+			EndTime:      bt[1],
+		})
+	}
+	c.JSON(http.StatusOK, gin.H{"bell_times": list})
+}
+
+// SaveBellTimes upserts the school bell schedule.
+func (h *ScheduleHandler) SaveBellTimes(c *gin.Context) {
+	var req struct {
+		BellTimes []models.BellTimeItem `json:"bell_times" binding:"required"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Qo'ng'iroq vaqtlari formati noto'g'ri", "details": err.Error()})
+		return
+	}
+	dbConn := c.MustGet("tenantDB").(*sql.DB)
+	tx, err := dbConn.Begin()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Tranzaksiya xatoligi"})
+		return
+	}
+	defer tx.Rollback()
+
+	for _, item := range req.BellTimes {
+		_, err := tx.Exec(`
+			INSERT INTO school_bell_times (lesson_number, start_time, end_time, updated_at)
+			VALUES ($1, $2, $3, NOW())
+			ON CONFLICT (lesson_number) DO UPDATE SET
+			  start_time = EXCLUDED.start_time,
+			  end_time = EXCLUDED.end_time,
+			  updated_at = NOW()
+		`, item.LessonNumber, strings.TrimSpace(item.StartTime), strings.TrimSpace(item.EndTime))
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Saqlashda xatolik", "details": err.Error()})
+			return
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Tranzaksiyani tasdiqlashda xatolik"})
+		return
+	}
+	invalidateScheduleCache(c)
+	c.JSON(http.StatusOK, gin.H{"message": "Qo'ng'iroq vaqtlari saqlandi", "bell_times": req.BellTimes})
+}
+
+// CheckScheduleConflicts checks room & teacher overlaps across other classes for the given schedule draft.
+func (h *ScheduleHandler) CheckScheduleConflicts(c *gin.Context) {
+	classID, err := strconv.Atoi(c.Param("id"))
+	if err != nil || classID <= 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid class ID"})
+		return
+	}
+	var req struct {
+		StartDate string                       `json:"start_date" binding:"required"`
+		EndDate   string                       `json:"end_date" binding:"required"`
+		Lessons   []models.ScheduleLessonInput `json:"lessons" binding:"required"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Noto'g'ri so'rov ma'lumotlari", "details": err.Error()})
+		return
+	}
+
+	dbConn := c.MustGet("tenantDB").(*sql.DB)
+
+	type conflictItem struct {
+		Type              string `json:"type"` // "TEACHER" | "ROOM"
+		DayOfWeek         int    `json:"day_of_week"`
+		LessonNumber      int    `json:"lesson_number"`
+		ConflictClassName string `json:"conflict_class_name"`
+		SubjectName       string `json:"subject_name"`
+		TeacherName       string `json:"teacher_name,omitempty"`
+		Room              string `json:"room,omitempty"`
+		Message           string `json:"message"`
+	}
+	conflicts := []conflictItem{}
+
+	// Map (classID, subjectID) -> teacher(s) for this class
+	teacherBySub := make(map[int][]struct {
+		ID   int
+		Name string
+	})
+	tRows, err := dbConn.Query(`
+		SELECT ct.subject_id, ct.teacher_id, TRIM(u.first_name || ' ' || u.last_name)
+		FROM class_teachers ct
+		JOIN users u ON u.id = ct.teacher_id AND u.is_deleted = false
+		WHERE ct.class_id = $1 AND ct.subject_id IS NOT NULL AND ct.is_deleted = false
+	`, classID)
+	if err == nil {
+		defer tRows.Close()
+		for tRows.Next() {
+			var sid, tid int
+			var tname string
+			if tRows.Scan(&sid, &tid, &tname) == nil {
+				teacherBySub[sid] = append(teacherBySub[sid], struct {
+					ID   int
+					Name string
+				}{ID: tid, Name: tname})
+			}
+		}
+	}
+
+	for _, l := range req.Lessons {
+		// 1. Check Teacher conflict
+		for _, t := range teacherBySub[l.SubjectID] {
+			var cClassName, cSubName string
+			err := dbConn.QueryRow(`
+				SELECT cl.name, s.name
+				FROM class_schedules cs
+				JOIN classes cl ON cl.id = cs.class_id AND cl.is_deleted = false
+				JOIN subjects s ON s.id = cs.subject_id AND s.is_deleted = false
+				JOIN class_teachers ct ON ct.class_id = cs.class_id AND ct.subject_id = cs.subject_id AND ct.teacher_id = $1 AND ct.is_deleted = false
+				WHERE cs.class_id <> $2
+				  AND cs.day_of_week = $3
+				  AND cs.lesson_number = $4
+				  AND cs.is_deleted = false
+				  AND cs.start_date <= $6::date AND cs.end_date >= $5::date
+				LIMIT 1
+			`, t.ID, classID, l.DayOfWeek, l.LessonNumber, req.StartDate, req.EndDate).Scan(&cClassName, &cSubName)
+			if err == nil && cClassName != "" {
+				conflicts = append(conflicts, conflictItem{
+					Type:              "TEACHER",
+					DayOfWeek:         l.DayOfWeek,
+					LessonNumber:      l.LessonNumber,
+					ConflictClassName: cClassName,
+					SubjectName:       cSubName,
+					TeacherName:       t.Name,
+					Message:           fmt.Sprintf("%d-darsda %s %s sinfda (%s) darsda", l.LessonNumber, t.Name, cClassName, cSubName),
+				})
+			}
+		}
+
+		// 2. Check Room conflict
+		roomTrim := strings.TrimSpace(l.Room)
+		if roomTrim != "" {
+			var cClassName, cSubName string
+			err := dbConn.QueryRow(`
+				SELECT cl.name, s.name
+				FROM class_schedules cs
+				JOIN classes cl ON cl.id = cs.class_id AND cl.is_deleted = false
+				JOIN subjects s ON s.id = cs.subject_id AND s.is_deleted = false
+				WHERE cs.class_id <> $1
+				  AND cs.day_of_week = $2
+				  AND cs.lesson_number = $3
+				  AND LOWER(TRIM(COALESCE(cs.room, ''))) = LOWER($4)
+				  AND cs.is_deleted = false
+				  AND cs.start_date <= $6::date AND cs.end_date >= $5::date
+				LIMIT 1
+			`, classID, l.DayOfWeek, l.LessonNumber, roomTrim, req.StartDate, req.EndDate).Scan(&cClassName, &cSubName)
+			if err == nil && cClassName != "" {
+				conflicts = append(conflicts, conflictItem{
+					Type:              "ROOM",
+					DayOfWeek:         l.DayOfWeek,
+					LessonNumber:      l.LessonNumber,
+					ConflictClassName: cClassName,
+					SubjectName:       cSubName,
+					Room:              roomTrim,
+					Message:           fmt.Sprintf("%d-darsda %s xonasi %s sinf tomonidan band (%s)", l.LessonNumber, roomTrim, cClassName, cSubName),
+				})
+			}
+		}
+	}
+
+	c.JSON(http.StatusOK, gin.H{"conflicts": conflicts, "has_conflicts": len(conflicts) > 0})
+}
+
+// GetTeacherMonthSummary returns per-day lesson counts & holidays for a month calendar view.
+func (h *ScheduleHandler) GetTeacherMonthSummary(c *gin.Context) {
+	dbConn := c.MustGet("tenantDB").(*sql.DB)
+	userIDVal, _ := c.Get("userID")
+	currentUserID, _ := strconv.Atoi(fmt.Sprintf("%v", userIDVal))
+	roleVal, _ := c.Get("role")
+	userRole, _ := roleVal.(string)
+
+	targetTeacherID := currentUserID
+	if userRole == "ADMIN" && c.Query("teacher_id") != "" {
+		if tid, err := strconv.Atoi(c.Query("teacher_id")); err == nil && tid > 0 {
+			targetTeacherID = tid
+		}
+	}
+
+	now := time.Now()
+	year := now.Year()
+	month := int(now.Month())
+	if y, err := strconv.Atoi(c.Query("year")); err == nil && y >= 2020 && y <= 2100 {
+		year = y
+	}
+	if m, err := strconv.Atoi(c.Query("month")); err == nil && m >= 1 && m <= 12 {
+		month = m
+	}
+
+	firstDay := time.Date(year, time.Month(month), 1, 0, 0, 0, 0, time.UTC)
+	lastDay := firstDay.AddDate(0, 1, -1)
+
+	// Load teacher's class-subject assignments
+	type cSubj map[int]bool
+	classSubj := make(map[int]cSubj)
+	var classIDs []int
+	ctRows, err := dbConn.Query(`
+		SELECT ct.class_id, COALESCE(ct.subject_id, 0)
+		FROM class_teachers ct
+		JOIN classes cl ON cl.id = ct.class_id AND cl.is_deleted = false
+		WHERE ct.teacher_id = $1 AND ct.is_deleted = false
+	`, targetTeacherID)
+	if err == nil {
+		for ctRows.Next() {
+			var cid, sid int
+			if ctRows.Scan(&cid, &sid) == nil {
+				if _, ok := classSubj[cid]; !ok {
+					classSubj[cid] = make(cSubj)
+					classIDs = append(classIDs, cid)
+				}
+				if sid > 0 {
+					classSubj[cid][sid] = true
+				}
+			}
+		}
+		ctRows.Close()
+	}
+
+	// Load holidays in month
+	holidays := make(map[string]string)
+	hRows, err := dbConn.Query(`
+		SELECT to_char(holiday_date, 'YYYY-MM-DD'), name
+		FROM school_holidays
+		WHERE holiday_date BETWEEN $1 AND $2 AND is_deleted = false
+		  AND (cardinality(target_levels) IS NULL OR cardinality(target_levels) = 0)
+		  AND (cardinality(target_classes) IS NULL OR cardinality(target_classes) = 0)
+	`, firstDay, lastDay)
+	if err == nil {
+		for hRows.Next() {
+			var dStr, hName string
+			if hRows.Scan(&dStr, &hName) == nil {
+				holidays[dStr] = hName
+			}
+		}
+		hRows.Close()
+	}
+
+	// Preload schedules intersecting this month for teacher's classes
+	type schedRow struct {
+		classID      int
+		dayOfWeek    int
+		lessonNumber int
+		subjectID    int
+		startDate    time.Time
+		endDate      time.Time
+	}
+	var allScheds []schedRow
+	if len(classIDs) > 0 {
+		sRows, err := dbConn.Query(`
+			SELECT class_id, day_of_week, lesson_number, subject_id, start_date, end_date
+			FROM class_schedules
+			WHERE class_id = ANY($1) AND is_deleted = false
+			  AND start_date <= $3::date AND end_date >= $2::date
+		`, pq.Array(classIDs), firstDay, lastDay)
+		if err == nil {
+			for sRows.Next() {
+				var sr schedRow
+				if sRows.Scan(&sr.classID, &sr.dayOfWeek, &sr.lessonNumber, &sr.subjectID, &sr.startDate, &sr.endDate) == nil {
+					allScheds = append(allScheds, sr)
+				}
+			}
+			sRows.Close()
+		}
+	}
+
+	// Preload distinct marked lesson slots in month
+	markedByDate := make(map[string]map[string]bool)
+	if len(classIDs) > 0 {
+		gRows, err := dbConn.Query(`
+			SELECT to_char(g.grade_date::date, 'YYYY-MM-DD'), st.class_id, g.subject_id, g.lesson_number
+			FROM grades g
+			JOIN students st ON st.id = g.student_id AND st.is_deleted = false
+			WHERE st.class_id = ANY($1)
+			  AND g.grade_date::date BETWEEN $2::date AND $3::date
+			  AND g.is_deleted = false
+			  AND g.lesson_number IS NOT NULL
+			GROUP BY 1, 2, 3, 4
+		`, pq.Array(classIDs), firstDay, lastDay)
+		if err == nil {
+			for gRows.Next() {
+				var dStr string
+				var cid, sid, lnum int
+				if gRows.Scan(&dStr, &cid, &sid, &lnum) == nil {
+					if markedByDate[dStr] == nil {
+						markedByDate[dStr] = make(map[string]bool)
+					}
+					markedByDate[dStr][fmt.Sprintf("%d-%d-%d", cid, sid, lnum)] = true
+				}
+			}
+			gRows.Close()
+		}
+	}
+
+	type daySummary struct {
+		Date          string  `json:"date"`
+		DayOfWeek     int     `json:"day_of_week"`
+		IsWeekend     bool    `json:"is_weekend"`
+		IsHoliday     bool    `json:"is_holiday"`
+		HolidayName   *string `json:"holiday_name,omitempty"`
+		LessonsCount  int     `json:"lessons_count"`
+		MarkedCount   int     `json:"marked_count"`
+	}
+
+	days := []daySummary{}
+	for d := firstDay; !d.After(lastDay); d = d.AddDate(0, 0, 1) {
+		dStr := d.Format("2006-01-02")
+		dow := int(d.Weekday())
+		if dow == 0 {
+			dow = 7
+		}
+		isWeekend := dow == 7
+		hName, isHoliday := holidays[dStr]
+		var hPtr *string
+		if isHoliday {
+			nameCopy := hName
+			hPtr = &nameCopy
+		}
+
+		lessonsCount := 0
+		markedCount := 0
+		if !isWeekend && !isHoliday {
+			for _, sr := range allScheds {
+				if sr.dayOfWeek == dow && !d.Before(sr.startDate) && !d.After(sr.endDate) {
+					subMap := classSubj[sr.classID]
+					if subMap[sr.subjectID] || len(subMap) == 0 {
+						lessonsCount++
+						key := fmt.Sprintf("%d-%d-%d", sr.classID, sr.subjectID, sr.lessonNumber)
+						if markedByDate[dStr] != nil && markedByDate[dStr][key] {
+							markedCount++
+						}
+					}
+				}
+			}
+		}
+
+		days = append(days, daySummary{
+			Date:         dStr,
+			DayOfWeek:    dow,
+			IsWeekend:    isWeekend,
+			IsHoliday:    isHoliday,
+			HolidayName:  hPtr,
+			LessonsCount: lessonsCount,
+			MarkedCount:  markedCount,
+		})
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"year":  year,
+		"month": month,
+		"days":  days,
 	})
 }
 

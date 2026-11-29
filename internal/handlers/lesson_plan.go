@@ -572,8 +572,10 @@ func (h *LessonPlanHandler) GetClassSubjects(c *gin.Context) {
 		)`, classID, currentUserID).Scan(&isMainTeacher)
 
 	type SimpleItem struct {
-		ID   int    `json:"id"`
-		Name string `json:"name"`
+		ID          int    `json:"id"`
+		Name        string `json:"name"`
+		TotalSlots  int    `json:"total_slots"`
+		FilledCount int    `json:"filled_count"`
 	}
 	var subjectsList []SimpleItem
 
@@ -605,6 +607,51 @@ func (h *LessonPlanHandler) GetClassSubjects(c *gin.Context) {
 		for rows.Next() {
 			var it SimpleItem
 			if err := rows.Scan(&it.ID, &it.Name); err == nil {
+				_ = dbConn.QueryRow(`
+					SELECT COUNT(*)::int
+					FROM lesson_plans
+					WHERE class_id = $1 AND subject_id = $2 AND is_deleted = false
+					  AND TRIM(COALESCE(topic_name, '')) <> ''
+				`, classID, it.ID).Scan(&it.FilledCount)
+
+				// Calculate total scheduled slots in the latest schedule period for this class & subject
+				slotRows, sErr := dbConn.Query(`
+					SELECT cs.day_of_week, cs.start_date, cs.end_date
+					FROM class_schedules cs
+					WHERE cs.class_id = $1 AND cs.subject_id = $2 AND cs.is_deleted = false
+					  AND cs.start_date = (
+						  SELECT MAX(cs2.start_date) FROM class_schedules cs2
+						  WHERE cs2.class_id = $1 AND cs2.is_deleted = false
+					  )
+				`, classID, it.ID)
+				if sErr == nil {
+					for slotRows.Next() {
+						var dow int
+						var sDate, eDate time.Time
+						if slotRows.Scan(&dow, &sDate, &eDate) == nil {
+							for d := sDate; !d.After(eDate); d = d.AddDate(0, 0, 1) {
+								wd := int(d.Weekday())
+								if wd == 0 {
+									wd = 7
+								}
+								if wd == dow {
+									it.TotalSlots++
+								}
+							}
+						}
+					}
+					slotRows.Close()
+				}
+				if it.TotalSlots == 0 {
+					_ = dbConn.QueryRow(`
+						SELECT COUNT(*)::int FROM lesson_plans
+						WHERE class_id = $1 AND subject_id = $2 AND is_deleted = false
+					`, classID, it.ID).Scan(&it.TotalSlots)
+				}
+				if it.FilledCount > it.TotalSlots {
+					it.TotalSlots = it.FilledCount
+				}
+
 				subjectsList = append(subjectsList, it)
 			}
 		}

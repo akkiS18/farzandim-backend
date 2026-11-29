@@ -101,11 +101,17 @@ type TenantUserResponse struct {
 	BirthDate          *time.Time `json:"birthdate,omitempty"`
 	EnrollmentDate     *time.Time `json:"enrollment_date,omitempty"`
 	INA                *string    `json:"ina,omitempty"`
-	PhotoURL           *string    `json:"photo_url,omitempty"`
-	Balance            *float64   `json:"balance,omitempty"`
-	IsDeleted          *bool      `json:"is_deleted,omitempty"`
-	DeletedAt          *time.Time `json:"deleted_at,omitempty"`
-	CreatedAt          time.Time  `json:"created_at"`
+	PhotoURL            *string    `json:"photo_url,omitempty"`
+	Balance             *float64   `json:"balance,omitempty"`
+	IsDeleted           *bool      `json:"is_deleted,omitempty"`
+	DeletedAt           *time.Time `json:"deleted_at,omitempty"`
+	RelationType        *string    `json:"relation_type,omitempty"`
+	AppStatus           *string    `json:"app_status,omitempty"`
+	ActiveAccessCode    *string    `json:"active_access_code,omitempty"`
+	ActiveCodeExpiresAt *time.Time `json:"active_code_expires_at,omitempty"`
+	ParentsCount        *int       `json:"parents_count,omitempty"`
+	AvgGrade            *float64   `json:"avg_grade,omitempty"`
+	CreatedAt           time.Time  `json:"created_at"`
 }
 
 // ListUsers lists all active users in the school tenant database with filters
@@ -166,7 +172,10 @@ func (h *ImportHandler) ListUsers(c *gin.Context) {
 			       s.class_id, cl.name as class_name,
 			       s.id as student_id, NULL::text as student_name,
 			       u.passport, s.address, s.birthdate, s.ina, s.qorovul_photo_url, s.balance, s.enrollment_date,
-			       s.is_deleted as student_is_deleted, s.deleted_at as student_deleted_at
+			       s.is_deleted as student_is_deleted, s.deleted_at as student_deleted_at,
+			       sp.relation_type, NULL::text as app_status, NULL::text as active_access_code, NULL::timestamptz as active_code_expires_at,
+			       (SELECT COUNT(*)::int FROM student_parents spc JOIN users pu ON pu.id = spc.parent_id AND pu.is_deleted = false WHERE spc.student_id = s.id) as parents_count,
+			       (SELECT ROUND(AVG(g.numeric_value)::numeric, 1)::float8 FROM grades g WHERE g.student_id = s.id AND g.is_deleted = false AND g.grade_type = 'MASTERY' AND g.numeric_value IS NOT NULL) as avg_grade
 			FROM users u
 			JOIN roles r ON u.role_id = r.id
 			JOIN students s ON u.id = s.user_id AND %s
@@ -186,7 +195,10 @@ func (h *ImportHandler) ListUsers(c *gin.Context) {
 			       s.class_id, cl.name as class_name,
 			       s.id as student_id, NULL::text as student_name,
 			       u.passport, s.address, s.birthdate, s.ina, s.qorovul_photo_url, s.balance, s.enrollment_date,
-			       s.is_deleted as student_is_deleted, s.deleted_at as student_deleted_at
+			       s.is_deleted as student_is_deleted, s.deleted_at as student_deleted_at,
+			       NULL::text as relation_type, NULL::text as app_status, NULL::text as active_access_code, NULL::timestamptz as active_code_expires_at,
+			       (SELECT COUNT(*)::int FROM student_parents spc JOIN users pu ON pu.id = spc.parent_id AND pu.is_deleted = false WHERE spc.student_id = s.id) as parents_count,
+			       (SELECT ROUND(AVG(g.numeric_value)::numeric, 1)::float8 FROM grades g WHERE g.student_id = s.id AND g.is_deleted = false AND g.grade_type = 'MASTERY' AND g.numeric_value IS NOT NULL) as avg_grade
 			FROM users u
 			JOIN roles r ON u.role_id = r.id
 			JOIN students s ON u.id = s.user_id AND %s
@@ -200,13 +212,29 @@ func (h *ImportHandler) ListUsers(c *gin.Context) {
 			       s.class_id, cl.name as class_name,
 			       s.id as student_id, (su.last_name || ' ' || su.first_name || COALESCE(' ' || su.middle_name, '')) as student_name,
 			       u.passport, NULL::text as address, NULL::date as birthdate, NULL::text as ina, NULL::text as qorovul_photo_url, NULL::numeric as balance, NULL::date as enrollment_date,
-			       u.is_deleted as student_is_deleted, u.deleted_at as student_deleted_at
+			       u.is_deleted as student_is_deleted, u.deleted_at as student_deleted_at,
+			       sp.relation_type,
+			       CASE
+			           WHEN u.password_reset_required = false THEN 'ACTIVE'
+			           WHEN pac.code IS NOT NULL THEN 'CODE_SENT'
+			           ELSE 'NOT_LOGGED_IN'
+			       END as app_status,
+			       pac.code as active_access_code,
+			       pac.expires_at as active_code_expires_at,
+			       NULL::int as parents_count,
+			       NULL::float8 as avg_grade
 			FROM users u
 			JOIN roles r ON u.role_id = r.id
 			LEFT JOIN student_parents sp ON sp.parent_id = u.id
 			LEFT JOIN students s ON sp.student_id = s.id AND %s
 			LEFT JOIN users su ON s.user_id = su.id AND %s
 			LEFT JOIN classes cl ON s.class_id = cl.id AND cl.is_deleted = false
+			LEFT JOIN LATERAL (
+				SELECT code, expires_at
+				FROM parent_access_codes
+				WHERE parent_id = u.id AND is_used = false AND expires_at > NOW()
+				ORDER BY created_at DESC LIMIT 1
+			) pac ON true
 			WHERE %s AND r.name = 'PARENT'`, sDeletedCond, suDeletedCond, uDeletedCond)
 
 		if classFilter != "" {
@@ -223,7 +251,10 @@ func (h *ImportHandler) ListUsers(c *gin.Context) {
 			       s.class_id, cl.name as class_name,
 			       s.id as student_id, NULL::text as student_name,
 			       u.passport, s.address, s.birthdate, s.ina, s.qorovul_photo_url, s.balance, s.enrollment_date,
-			       COALESCE(s.is_deleted, u.is_deleted) as student_is_deleted, COALESCE(s.deleted_at, u.deleted_at) as student_deleted_at
+			       COALESCE(s.is_deleted, u.is_deleted) as student_is_deleted, COALESCE(s.deleted_at, u.deleted_at) as student_deleted_at,
+			       NULL::text as relation_type, NULL::text as app_status, NULL::text as active_access_code, NULL::timestamptz as active_code_expires_at,
+			       CASE WHEN s.id IS NOT NULL THEN (SELECT COUNT(*)::int FROM student_parents spc JOIN users pu ON pu.id = spc.parent_id AND pu.is_deleted = false WHERE spc.student_id = s.id) ELSE NULL::int END as parents_count,
+			       CASE WHEN s.id IS NOT NULL THEN (SELECT ROUND(AVG(g.numeric_value)::numeric, 1)::float8 FROM grades g WHERE g.student_id = s.id AND g.is_deleted = false AND g.grade_type = 'MASTERY' AND g.numeric_value IS NOT NULL) ELSE NULL::float8 END as avg_grade
 			FROM users u
 			JOIN roles r ON u.role_id = r.id
 			LEFT JOIN students s ON u.id = s.user_id AND %s
@@ -311,12 +342,17 @@ func (h *ImportHandler) ListUsers(c *gin.Context) {
 		var balanceNull sql.NullFloat64
 		var isDeletedNull sql.NullBool
 		var deletedAtNull sql.NullTime
+		var relationTypeNull, appStatusNull, activeAccessCodeNull sql.NullString
+		var activeCodeExpiresAtNull sql.NullTime
+		var parentsCountNull sql.NullInt64
+		var avgGradeNull sql.NullFloat64
 
 		err := rows.Scan(
 			&u.ID, &emailNull, &phoneNull, &u.FirstName, &u.LastName, &middleNameNull, &u.RoleID, &u.RoleName, &u.CreatedAt,
 			&classIDNull, &classNameNull, &studentIDNull, &studentNameNull,
 			&passportNull, &addressNull, &birthdateNull, &inaNull, &photoURLNull, &balanceNull, &enrollmentDateNull,
 			&isDeletedNull, &deletedAtNull,
+			&relationTypeNull, &appStatusNull, &activeAccessCodeNull, &activeCodeExpiresAtNull, &parentsCountNull, &avgGradeNull,
 		)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to parse user records", "details": err.Error()})
@@ -372,6 +408,26 @@ func (h *ImportHandler) ListUsers(c *gin.Context) {
 		}
 		if deletedAtNull.Valid {
 			u.DeletedAt = &deletedAtNull.Time
+		}
+		if relationTypeNull.Valid && relationTypeNull.String != "" {
+			u.RelationType = &relationTypeNull.String
+		}
+		if appStatusNull.Valid && appStatusNull.String != "" {
+			u.AppStatus = &appStatusNull.String
+		}
+		if activeAccessCodeNull.Valid && activeAccessCodeNull.String != "" {
+			u.ActiveAccessCode = &activeAccessCodeNull.String
+		}
+		if activeCodeExpiresAtNull.Valid {
+			u.ActiveCodeExpiresAt = &activeCodeExpiresAtNull.Time
+		}
+		if parentsCountNull.Valid {
+			pc := int(parentsCountNull.Int64)
+			u.ParentsCount = &pc
+		}
+		if avgGradeNull.Valid {
+			ag := avgGradeNull.Float64
+			u.AvgGrade = &ag
 		}
 
 		usersList = append(usersList, u)

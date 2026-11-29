@@ -14,12 +14,19 @@ import (
 	"github.com/farzandim/backend/internal/models"
 	"github.com/farzandim/backend/internal/services"
 	"github.com/gin-gonic/gin"
+	"github.com/lib/pq"
 )
+
+func resolveAnnouncementSchoolID(c *gin.Context) string {
+	if s := c.GetString("schoolID"); s != "" {
+		return s
+	}
+	return c.GetString("currentSchoolID")
+}
 
 func invalidateAnnouncementCache(c *gin.Context) {
 	if cache.GlobalCache != nil {
-		schoolIDVal, _ := c.Get("schoolID")
-		schoolID, _ := schoolIDVal.(string)
+		schoolID := resolveAnnouncementSchoolID(c)
 		cache.GlobalCache.InvalidatePrefix("announcements:" + schoolID)
 	}
 }
@@ -31,20 +38,27 @@ func NewAnnouncementHandler() *AnnouncementHandler {
 }
 
 type CreateAnnouncementRequest struct {
-	ImageURLs  []string `json:"image_urls"`
-	Title      string   `json:"title" binding:"required"`
-	Content    string   `json:"content" binding:"required"`
-	ClassIDs   []int    `json:"class_ids"`   // Optional.
-	LevelIDs   []int    `json:"level_ids"`   // Optional.
-	StudentIDs []int    `json:"student_ids"` // Optional.
-	IsPoll     bool     `json:"is_poll"`
-	Options    []string `json:"options"`
+	ImageURLs    []string `json:"image_urls"`
+	Title        string   `json:"title" binding:"required"`
+	Content      string   `json:"content" binding:"required"`
+	ClassIDs     []int    `json:"class_ids"`   // Optional.
+	LevelIDs     []int    `json:"level_ids"`   // Optional.
+	StudentIDs   []int    `json:"student_ids"` // Optional.
+	IsPoll       bool     `json:"is_poll"`
+	Options      []string `json:"options"`
+	IsDraft      bool     `json:"is_draft"`
+	SendWeb      *bool    `json:"send_web"`
+	SendTelegram *bool    `json:"send_telegram"`
 }
 
 func ensureAnnouncementPollColumns(db *sql.DB) {
 	_, _ = db.Exec(`
 		ALTER TABLE announcements ADD COLUMN IF NOT EXISTS is_poll BOOLEAN NOT NULL DEFAULT FALSE;
 		ALTER TABLE announcements ADD COLUMN IF NOT EXISTS telegram_poll_id VARCHAR(255);
+		ALTER TABLE announcements ADD COLUMN IF NOT EXISTS is_draft BOOLEAN NOT NULL DEFAULT FALSE;
+		ALTER TABLE announcements ADD COLUMN IF NOT EXISTS send_web BOOLEAN NOT NULL DEFAULT TRUE;
+		ALTER TABLE announcements ADD COLUMN IF NOT EXISTS send_telegram BOOLEAN NOT NULL DEFAULT TRUE;
+		ALTER TABLE announcements ADD COLUMN IF NOT EXISTS views_count INT NOT NULL DEFAULT 0;
 
 		CREATE TABLE IF NOT EXISTS announcement_poll_options (
 			id SERIAL PRIMARY KEY,
@@ -68,6 +82,13 @@ func ensureAnnouncementPollColumns(db *sql.DB) {
 			telegram_poll_id VARCHAR(255) NOT NULL UNIQUE,
 			chat_id BIGINT,
 			created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+		);
+
+		CREATE TABLE IF NOT EXISTS announcement_views (
+			announcement_id INT NOT NULL REFERENCES announcements(id) ON DELETE CASCADE,
+			user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			viewed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+			PRIMARY KEY (announcement_id, user_id)
 		);
 	`)
 }
@@ -238,11 +259,20 @@ func (h *AnnouncementHandler) CreateAnnouncement(c *gin.Context) {
 	}
 	defer tx.Rollback()
 
+	sendWeb := true
+	if req.SendWeb != nil {
+		sendWeb = *req.SendWeb
+	}
+	sendTelegram := true
+	if req.SendTelegram != nil {
+		sendTelegram = *req.SendTelegram
+	}
+
 	// Insert Announcement
 	var announcementID int
 	query := `
-		INSERT INTO announcements (title, content, author_id, is_poll, image_urls)
-		VALUES ($1, $2, $3, $4, $5)
+		INSERT INTO announcements (title, content, author_id, is_poll, image_urls, is_draft, send_web, send_telegram)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		RETURNING id, created_at, updated_at
 	`
 	var createdAt, updatedAt time.Time
@@ -250,7 +280,7 @@ func (h *AnnouncementHandler) CreateAnnouncement(c *gin.Context) {
 	if req.ImageURLs == nil {
 		imageJSON = []byte("[]")
 	}
-	err = tx.QueryRow(query, req.Title, req.Content, userID, req.IsPoll, imageJSON).Scan(&announcementID, &createdAt, &updatedAt)
+	err = tx.QueryRow(query, req.Title, req.Content, userID, req.IsPoll, imageJSON, req.IsDraft, sendWeb, sendTelegram).Scan(&announcementID, &createdAt, &updatedAt)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create announcement", "details": err.Error()})
 		return
@@ -325,19 +355,23 @@ func (h *AnnouncementHandler) CreateAnnouncement(c *gin.Context) {
 	}
 
 	ann := models.Announcement{
-		ImageURLs:   req.ImageURLs,
-		ID:          announcementID,
-		Title:       req.Title,
-		Content:     req.Content,
-		AuthorID:    userID,
-		IsPoll:      req.IsPoll,
-		PollOptions: pollOptionsList,
-		ClassIDs:    req.ClassIDs,
-		LevelIDs:    req.LevelIDs,
-		StudentIDs:  req.StudentIDs,
-		IsDeleted:   false,
-		CreatedAt:   createdAt,
-		UpdatedAt:   updatedAt,
+		ImageURLs:    req.ImageURLs,
+		ID:           announcementID,
+		Title:        req.Title,
+		Content:      req.Content,
+		AuthorID:     userID,
+		IsPoll:       req.IsPoll,
+		IsDraft:      req.IsDraft,
+		SendWeb:      sendWeb,
+		SendTelegram: sendTelegram,
+		ViewsCount:   0,
+		PollOptions:  pollOptionsList,
+		ClassIDs:     req.ClassIDs,
+		LevelIDs:     req.LevelIDs,
+		StudentIDs:   req.StudentIDs,
+		IsDeleted:    false,
+		CreatedAt:    createdAt,
+		UpdatedAt:    updatedAt,
 	}
 
 	// Write Audit Log
@@ -356,11 +390,10 @@ func (h *AnnouncementHandler) CreateAnnouncement(c *gin.Context) {
 
 	invalidateAnnouncementCache(c)
 
-	// Fetch current school ID for sending notification
-	currentSchoolID := c.GetString("currentSchoolID")
-
-	// Trigger Telegram notification asynchronously (SendAnnouncementNotification is already async internally for message delivery)
-	services.SendAnnouncementNotification(currentSchoolID, &ann)
+	currentSchoolID := resolveAnnouncementSchoolID(c)
+	if !ann.IsDraft && ann.SendTelegram {
+		services.SendAnnouncementNotification(currentSchoolID, &ann)
+	}
 
 	c.JSON(http.StatusCreated, ann)
 }
@@ -408,13 +441,17 @@ func (h *AnnouncementHandler) ListAnnouncements(c *gin.Context) {
 		query := `
 			SELECT DISTINCT a.id, a.title, a.content, a.author_id, 
 				u.first_name || ' ' || u.last_name as author_name, 
-				a.is_poll, a.created_at, a.updated_at, a.image_urls
+				a.is_poll, COALESCE(a.is_draft, false), COALESCE(a.send_web, true), COALESCE(a.send_telegram, true), COALESCE(a.views_count, 0),
+				a.created_at, a.updated_at, a.image_urls
 			FROM announcements a
 			JOIN users u ON a.author_id = u.id
 			LEFT JOIN announcement_classes ac ON a.id = ac.announcement_id
 			LEFT JOIN announcement_levels al ON a.id = al.announcement_id
 			LEFT JOIN announcement_students ast ON a.id = ast.announcement_id
-			WHERE a.is_deleted = false AND (
+			WHERE a.is_deleted = false
+			  AND COALESCE(a.is_draft, false) = false
+			  AND COALESCE(a.send_web, true) = true
+			  AND (
 				(ac.class_id IS NULL AND al.level IS NULL AND ast.student_id IS NULL) OR
 				ac.class_id IN (
 					SELECT s.class_id 
@@ -446,13 +483,17 @@ func (h *AnnouncementHandler) ListAnnouncements(c *gin.Context) {
 		query := `
 			SELECT DISTINCT a.id, a.title, a.content, a.author_id, 
 				u.first_name || ' ' || u.last_name as author_name, 
-				a.is_poll, a.created_at, a.updated_at, a.image_urls
+				a.is_poll, COALESCE(a.is_draft, false), COALESCE(a.send_web, true), COALESCE(a.send_telegram, true), COALESCE(a.views_count, 0),
+				a.created_at, a.updated_at, a.image_urls
 			FROM announcements a
 			JOIN users u ON a.author_id = u.id
 			LEFT JOIN announcement_classes ac ON a.id = ac.announcement_id
 			LEFT JOIN announcement_levels al ON a.id = al.announcement_id
 			LEFT JOIN announcement_students ast ON a.id = ast.announcement_id
-			WHERE a.is_deleted = false AND (
+			WHERE a.is_deleted = false
+			  AND COALESCE(a.is_draft, false) = false
+			  AND COALESCE(a.send_web, true) = true
+			  AND (
 				(ac.class_id IS NULL AND al.level IS NULL AND ast.student_id IS NULL) OR
 				ac.class_id IN (
 					SELECT s.class_id 
@@ -474,16 +515,18 @@ func (h *AnnouncementHandler) ListAnnouncements(c *gin.Context) {
 			ORDER BY a.created_at DESC`
 		rows, err = dbConn.Query(query, studentUserID)
 	} else {
-		// ADMIN or TEACHER can see all announcements
+		// ADMIN sees all; TEACHER sees published + own drafts
 		query := `
 			SELECT a.id, a.title, a.content, a.author_id, 
 				u.first_name || ' ' || u.last_name as author_name, 
-				a.is_poll, a.created_at, a.updated_at, a.image_urls
+				a.is_poll, COALESCE(a.is_draft, false), COALESCE(a.send_web, true), COALESCE(a.send_telegram, true), COALESCE(a.views_count, 0),
+				a.created_at, a.updated_at, a.image_urls
 			FROM announcements a
 			JOIN users u ON a.author_id = u.id
 			WHERE a.is_deleted = false
+			  AND (COALESCE(a.is_draft, false) = false OR a.author_id = $1 OR $2 = 'ADMIN')
 			ORDER BY a.created_at DESC`
-		rows, err = dbConn.Query(query)
+		rows, err = dbConn.Query(query, currentUserID, role)
 	}
 
 	if err != nil {
@@ -496,7 +539,7 @@ func (h *AnnouncementHandler) ListAnnouncements(c *gin.Context) {
 	for rows.Next() {
 		var ann models.Announcement
 		var imageJSON []byte
-		err := rows.Scan(&ann.ID, &ann.Title, &ann.Content, &ann.AuthorID, &ann.AuthorName, &ann.IsPoll, &ann.CreatedAt, &ann.UpdatedAt, &imageJSON)
+		err := rows.Scan(&ann.ID, &ann.Title, &ann.Content, &ann.AuthorID, &ann.AuthorName, &ann.IsPoll, &ann.IsDraft, &ann.SendWeb, &ann.SendTelegram, &ann.ViewsCount, &ann.CreatedAt, &ann.UpdatedAt, &imageJSON)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to scan announcement data", "details": err.Error()})
 			return
@@ -832,4 +875,307 @@ func (h *AnnouncementHandler) GetPollVoters(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, voters)
+}
+
+// PublishAnnouncement promotes a draft announcement to published and sends notifications.
+func (h *AnnouncementHandler) PublishAnnouncement(c *gin.Context) {
+	annID, err := strconv.Atoi(c.Param("id"))
+	if err != nil || annID <= 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Noto'g'ri e'lon ID"})
+		return
+	}
+	dbConn := c.MustGet("tenantDB").(*sql.DB)
+	ensureAnnouncementPollColumns(dbConn)
+
+	userID, _ := strconv.Atoi(c.GetString("userID"))
+	role := c.GetString("role")
+
+	var ann models.Announcement
+	var imageJSON []byte
+	err = dbConn.QueryRow(`
+		SELECT a.id, a.title, a.content, a.author_id, COALESCE(u.first_name || ' ' || u.last_name, ''),
+		       a.is_poll, COALESCE(a.is_draft, false), COALESCE(a.send_web, true), COALESCE(a.send_telegram, true),
+		       COALESCE(a.views_count, 0), a.created_at, a.updated_at, a.image_urls
+		FROM announcements a
+		LEFT JOIN users u ON a.author_id = u.id
+		WHERE a.id = $1 AND a.is_deleted = false
+	`, annID).Scan(
+		&ann.ID, &ann.Title, &ann.Content, &ann.AuthorID, &ann.AuthorName,
+		&ann.IsPoll, &ann.IsDraft, &ann.SendWeb, &ann.SendTelegram,
+		&ann.ViewsCount, &ann.CreatedAt, &ann.UpdatedAt, &imageJSON,
+	)
+	if err == sql.ErrNoRows {
+		c.JSON(http.StatusNotFound, gin.H{"error": "E'lon topilmadi"})
+		return
+	}
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "E'lonni yuklashda xatolik", "details": err.Error()})
+		return
+	}
+
+	if role != "ADMIN" && ann.AuthorID != userID {
+		c.JSON(http.StatusForbidden, gin.H{"error": "Faqat admin yoki e'lon muallifi nashr qila oladi"})
+		return
+	}
+
+	_ = json.Unmarshal(imageJSON, &ann.ImageURLs)
+
+	_, err = dbConn.Exec(`UPDATE announcements SET is_draft = false, updated_at = NOW() WHERE id = $1 AND is_deleted = false`, annID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Nashr qilishda xatolik", "details": err.Error()})
+		return
+	}
+	ann.IsDraft = false
+
+	// Populate target IDs & poll options for response + Telegram delivery
+	if cRows, cerr := dbConn.Query("SELECT class_id FROM announcement_classes WHERE announcement_id = $1", annID); cerr == nil {
+		for cRows.Next() {
+			var id int
+			if cRows.Scan(&id) == nil {
+				ann.ClassIDs = append(ann.ClassIDs, id)
+			}
+		}
+		cRows.Close()
+	}
+	if lRows, lerr := dbConn.Query("SELECT level FROM announcement_levels WHERE announcement_id = $1", annID); lerr == nil {
+		for lRows.Next() {
+			var lvl int
+			if lRows.Scan(&lvl) == nil {
+				ann.LevelIDs = append(ann.LevelIDs, lvl)
+			}
+		}
+		lRows.Close()
+	}
+	if sRows, serr := dbConn.Query("SELECT student_id FROM announcement_students WHERE announcement_id = $1", annID); serr == nil {
+		for sRows.Next() {
+			var sid int
+			if sRows.Scan(&sid) == nil {
+				ann.StudentIDs = append(ann.StudentIDs, sid)
+			}
+		}
+		sRows.Close()
+	}
+	if ann.IsPoll {
+		if oRows, oerr := dbConn.Query("SELECT id, option_text FROM announcement_poll_options WHERE announcement_id = $1 ORDER BY id ASC", annID); oerr == nil {
+			for oRows.Next() {
+				var opt models.PollOptionResponse
+				if oRows.Scan(&opt.ID, &opt.OptionText) == nil {
+					ann.PollOptions = append(ann.PollOptions, opt)
+				}
+			}
+			oRows.Close()
+		}
+	}
+
+	invalidateAnnouncementCache(c)
+	if ann.SendTelegram {
+		services.SendAnnouncementNotification(resolveAnnouncementSchoolID(c), &ann)
+	}
+
+	c.JSON(http.StatusOK, ann)
+}
+
+// TrackAnnouncementView records a unique user view and returns updated views_count.
+func (h *AnnouncementHandler) TrackAnnouncementView(c *gin.Context) {
+	annID, err := strconv.Atoi(c.Param("id"))
+	if err != nil || annID <= 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Noto'g'ri e'lon ID"})
+		return
+	}
+	dbConn := c.MustGet("tenantDB").(*sql.DB)
+	ensureAnnouncementPollColumns(dbConn)
+	userID, _ := strconv.Atoi(c.GetString("userID"))
+
+	res, err := dbConn.Exec(`
+		INSERT INTO announcement_views (announcement_id, user_id)
+		VALUES ($1, $2)
+		ON CONFLICT (announcement_id, user_id) DO NOTHING
+	`, annID, userID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Ko'rishni saqlashda xatolik", "details": err.Error()})
+		return
+	}
+	if aff, _ := res.RowsAffected(); aff > 0 {
+		_, _ = dbConn.Exec(`UPDATE announcements SET views_count = COALESCE(views_count, 0) + 1 WHERE id = $1`, annID)
+		invalidateAnnouncementCache(c)
+	}
+
+	var viewsCount int
+	_ = dbConn.QueryRow(`SELECT COALESCE(views_count, 0) FROM announcements WHERE id = $1`, annID).Scan(&viewsCount)
+	c.JSON(http.StatusOK, gin.H{"announcement_id": annID, "views_count": viewsCount})
+}
+
+type pollNonVoterItem struct {
+	UserID       int    `json:"user_id"`
+	FullName     string `json:"full_name"`
+	Phone        string `json:"phone"`
+	TelegramID   string `json:"telegram_id,omitempty"`
+	HasTelegram  bool   `json:"has_telegram"`
+	ChildrenInfo string `json:"children_info"`
+}
+
+func queryPollNonVoters(dbConn *sql.DB, annID int) ([]pollNonVoterItem, string, error) {
+	var title string
+	err := dbConn.QueryRow(`SELECT title FROM announcements WHERE id = $1 AND is_deleted = false`, annID).Scan(&title)
+	if err != nil {
+		return nil, "", err
+	}
+
+	var classIDs, levelIDs, studentIDs []int64
+	if rows, err := dbConn.Query("SELECT class_id FROM announcement_classes WHERE announcement_id = $1", annID); err == nil {
+		for rows.Next() {
+			var v int64
+			if rows.Scan(&v) == nil {
+				classIDs = append(classIDs, v)
+			}
+		}
+		rows.Close()
+	}
+	if rows, err := dbConn.Query("SELECT level FROM announcement_levels WHERE announcement_id = $1", annID); err == nil {
+		for rows.Next() {
+			var v int64
+			if rows.Scan(&v) == nil {
+				levelIDs = append(levelIDs, v)
+			}
+		}
+		rows.Close()
+	}
+	if rows, err := dbConn.Query("SELECT student_id FROM announcement_students WHERE announcement_id = $1", annID); err == nil {
+		for rows.Next() {
+			var v int64
+			if rows.Scan(&v) == nil {
+				studentIDs = append(studentIDs, v)
+			}
+		}
+		rows.Close()
+	}
+
+	hasTarget := len(classIDs) > 0 || len(levelIDs) > 0 || len(studentIDs) > 0
+	var rows *sql.Rows
+	if !hasTarget {
+		rows, err = dbConn.Query(`
+			SELECT DISTINCT u.id,
+			       TRIM(COALESCE(u.first_name, '') || ' ' || COALESCE(u.last_name, '')),
+			       COALESCE(u.phone, ''),
+			       COALESCE(u.telegram_id, ''),
+			       COALESCE((
+			           SELECT string_agg(CONCAT(st_u.first_name, ' ', st_u.last_name, CASE WHEN cl.name IS NOT NULL THEN ' (' || cl.name || ')' ELSE '' END), ', ')
+			           FROM student_parents sp
+			           JOIN students st ON sp.student_id = st.id AND st.is_deleted = false
+			           JOIN users st_u ON st.user_id = st_u.id AND st_u.is_deleted = false
+			           LEFT JOIN classes cl ON st.class_id = cl.id
+			           WHERE sp.parent_id = u.id
+			       ), '')
+			FROM users u
+			JOIN roles r ON u.role_id = r.id
+			WHERE r.name = 'PARENT' AND u.is_deleted = false
+			  AND u.id NOT IN (SELECT user_id FROM announcement_poll_votes WHERE announcement_id = $1)
+			ORDER BY 2
+		`, annID)
+	} else {
+		rows, err = dbConn.Query(`
+			SELECT DISTINCT u.id,
+			       TRIM(COALESCE(u.first_name, '') || ' ' || COALESCE(u.last_name, '')),
+			       COALESCE(u.phone, ''),
+			       COALESCE(u.telegram_id, ''),
+			       COALESCE((
+			           SELECT string_agg(CONCAT(st_u.first_name, ' ', st_u.last_name, CASE WHEN cl.name IS NOT NULL THEN ' (' || cl.name || ')' ELSE '' END), ', ')
+			           FROM student_parents sp2
+			           JOIN students st2 ON sp2.student_id = st2.id AND st2.is_deleted = false
+			           JOIN users st_u ON st2.user_id = st_u.id AND st_u.is_deleted = false
+			           LEFT JOIN classes cl ON st2.class_id = cl.id
+			           WHERE sp2.parent_id = u.id
+			       ), '')
+			FROM users u
+			JOIN roles r ON u.role_id = r.id
+			JOIN student_parents sp ON sp.parent_id = u.id
+			JOIN students s ON s.id = sp.student_id AND s.is_deleted = false
+			LEFT JOIN classes cl ON s.class_id = cl.id AND cl.is_deleted = false
+			WHERE r.name = 'PARENT' AND u.is_deleted = false
+			  AND (
+			      s.class_id = ANY($2)
+			      OR cl.level = ANY($3)
+			      OR s.id = ANY($4)
+			  )
+			  AND u.id NOT IN (SELECT user_id FROM announcement_poll_votes WHERE announcement_id = $1)
+			ORDER BY 2
+		`, annID, pq.Int64Array(classIDs), pq.Int64Array(levelIDs), pq.Int64Array(studentIDs))
+	}
+	if err != nil {
+		return nil, title, err
+	}
+	defer rows.Close()
+
+	list := []pollNonVoterItem{}
+	for rows.Next() {
+		var item pollNonVoterItem
+		if rows.Scan(&item.UserID, &item.FullName, &item.Phone, &item.TelegramID, &item.ChildrenInfo) == nil {
+			item.HasTelegram = strings.TrimSpace(item.TelegramID) != ""
+			list = append(list, item)
+		}
+	}
+	return list, title, nil
+}
+
+// GetPollNonVoters returns target parents who have not voted in the poll yet.
+func (h *AnnouncementHandler) GetPollNonVoters(c *gin.Context) {
+	annID, err := strconv.Atoi(c.Param("id"))
+	if err != nil || annID <= 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Noto'g'ri e'lon ID"})
+		return
+	}
+	dbConn := c.MustGet("tenantDB").(*sql.DB)
+	ensureAnnouncementPollColumns(dbConn)
+
+	list, _, err := queryPollNonVoters(dbConn, annID)
+	if err == sql.ErrNoRows {
+		c.JSON(http.StatusNotFound, gin.H{"error": "So'rovnoma topilmadi"})
+		return
+	}
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Ovoz bermaganlarni olishda xatolik", "details": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"announcement_id": annID,
+		"non_voters":      list,
+		"count":           len(list),
+	})
+}
+
+// RemindPollNonVoters sends a Telegram reminder to non-voting parents who have Telegram linked.
+func (h *AnnouncementHandler) RemindPollNonVoters(c *gin.Context) {
+	annID, err := strconv.Atoi(c.Param("id"))
+	if err != nil || annID <= 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Noto'g'ri e'lon ID"})
+		return
+	}
+	dbConn := c.MustGet("tenantDB").(*sql.DB)
+	ensureAnnouncementPollColumns(dbConn)
+
+	list, title, err := queryPollNonVoters(dbConn, annID)
+	if err == sql.ErrNoRows {
+		c.JSON(http.StatusNotFound, gin.H{"error": "So'rovnoma topilmadi"})
+		return
+	}
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Ovoz bermaganlarni olishda xatolik", "details": err.Error()})
+		return
+	}
+
+	var tids []string
+	for _, nv := range list {
+		if nv.HasTelegram {
+			tids = append(tids, nv.TelegramID)
+		}
+	}
+
+	reminderText := fmt.Sprintf("⏰ *So'rovnomaga eslatma*\n\n*%s*\n\nHurmatli ota-ona, ushbu so'rovnomada hali ovoz bermagansiz. Iltimos, fikringizni bildiring!", title)
+	queued := services.SendDirectTelegramReminder(resolveAnnouncementSchoolID(c), tids, reminderText)
+
+	c.JSON(http.StatusOK, gin.H{
+		"announcement_id":  annID,
+		"total_non_voters": len(list),
+		"telegram_queued":  queued,
+	})
 }
