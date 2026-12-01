@@ -465,6 +465,21 @@ func (h *GradeHandler) ListGrades(c *gin.Context) {
 				argCount++
 			}
 		}
+
+		// Teachers only ever see grades of the classes they are assigned to.
+		if userRole != "ADMIN" {
+			condition := ""
+			// The school-wide approval list shows exactly what ChangeGradeStatus lets this teacher approve.
+			if statusParam == "marked" && classIDParam == "" && studentIDParam == "" {
+				condition = " AND (ct.subject_id = g.subject_id OR ct.is_main_teacher = true)"
+			}
+			query += fmt.Sprintf(` AND EXISTS (
+				SELECT 1 FROM class_teachers ct
+				WHERE ct.class_id = st.class_id AND ct.teacher_id = $%d AND ct.is_deleted = false%s
+			)`, argCount, condition)
+			args = append(args, currentUserID)
+			argCount++
+		}
 	}
 
 	// Apply subject filter for all roles if applicable

@@ -49,10 +49,29 @@ func (h *ReportHandler) ExportSocialPassport(c *gin.Context) {
 	}
 
 	var className string
-	err = db.QueryRow("SELECT name FROM classes WHERE id = $1", classID).Scan(&className)
+	err = db.QueryRow("SELECT name FROM classes WHERE id = $1 AND is_deleted = false", classID).Scan(&className)
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Class not found"})
 		return
+	}
+
+	// The report holds passport numbers and phones: only ADMIN and the class's main teacher may export it.
+	role, _ := c.Get("role")
+	if role != "ADMIN" {
+		userIDVal, _ := c.Get("userID")
+		userIDStr, _ := userIDVal.(string)
+		currentUserID, _ := strconv.Atoi(userIDStr)
+		var isMain bool
+		err = db.QueryRow(`
+			SELECT EXISTS(
+				SELECT 1 FROM class_teachers
+				WHERE class_id = $1 AND teacher_id = $2 AND is_main_teacher = true AND is_deleted = false
+			)
+		`, classID, currentUserID).Scan(&isMain)
+		if err != nil || !isMain {
+			c.JSON(http.StatusForbidden, gin.H{"error": "Ruxsat berilmagan: siz ushbu sinf rahbari emassiz"})
+			return
+		}
 	}
 
 	query := `
@@ -60,15 +79,14 @@ func (h *ReportHandler) ExportSocialPassport(c *gin.Context) {
 			s.id AS student_id,
 			u.first_name, u.last_name, u.middle_name,
 			s.ina, s.address, s.birthdate, s.enrollment_date,
-			p.id AS parent_id,
+			pu.id AS parent_id,
 			pu.first_name AS p_first, pu.last_name AS p_last, pu.middle_name AS p_middle,
 			pu.passport AS p_passport, pu.phone AS p_phone,
-			sp.is_primary, sp.relation_type
+			sp.relation_type
 		FROM students s
 		JOIN users u ON s.user_id = u.id
 		LEFT JOIN student_parents sp ON s.id = sp.student_id
-		LEFT JOIN parents p ON sp.parent_id = p.id
-		LEFT JOIN users pu ON p.user_id = pu.id
+		LEFT JOIN users pu ON sp.parent_id = pu.id AND pu.is_deleted = false
 		WHERE s.class_id = $1 AND s.is_deleted = false AND u.is_deleted = false
 		ORDER BY u.last_name, u.first_name, s.id
 	`
@@ -109,13 +127,12 @@ func (h *ReportHandler) ExportSocialPassport(c *gin.Context) {
 		var sMiddle, sINA, sAddress, sBirthdate, sEnrollmentDate *string
 		var pID *int
 		var pFirst, pLast, pMiddle, pPassport, pPhone, pRelation *string
-		var pIsPrimary *bool
 
 		err := rows.Scan(
 			&sID, &sFirst, &sLast, &sMiddle,
 			&sINA, &sAddress, &sBirthdate, &sEnrollmentDate,
 			&pID, &pFirst, &pLast, &pMiddle,
-			&pPassport, &pPhone, &pIsPrimary, &pRelation,
+			&pPassport, &pPhone, &pRelation,
 		)
 		if err != nil {
 			continue
