@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/farzandim/backend/internal/db"
 	"github.com/gin-gonic/gin"
 	"github.com/lib/pq"
 	"github.com/xuri/excelize/v2"
@@ -28,54 +29,389 @@ func NewReportHandler() *ReportHandler {
 	return &ReportHandler{}
 }
 
+type socialPassportParent struct {
+	FirstName  string
+	LastName   string
+	MiddleName string
+	Passport   string
+	Phone      string
+	Relation   string
+}
+
+type socialPassportStudent struct {
+	ID             int
+	FirstName      string
+	LastName       string
+	MiddleName     string
+	INA            string
+	Address        string
+	Birthdate      string
+	EnrollmentDate string
+	Parents        []socialPassportParent
+}
+
+type socialPassportClassData struct {
+	ID       int
+	Name     string
+	Students []*socialPassportStudent
+}
+
+func currentAcademicYear(now time.Time) string {
+	y := now.Year()
+	if now.Month() >= time.August {
+		return fmt.Sprintf("%d/%d", y, y+1)
+	}
+	return fmt.Sprintf("%d/%d", y-1, y)
+}
+
+func joinNameParts(parts ...string) string {
+	var clean []string
+	for _, p := range parts {
+		t := strings.TrimSpace(p)
+		if t != "" {
+			clean = append(clean, t)
+		}
+	}
+	return strings.Join(clean, " ")
+}
+
+func formatBirthdateDMY(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if len(s) >= 10 {
+		if t, err := time.Parse("2006-01-02", s[:10]); err == nil {
+			return t.Format("02.01.2006")
+		}
+	}
+	if t := parseImportDate(s); t != nil {
+		return t.Format("02.01.2006")
+	}
+	return s
+}
+
+func resolveSocialPassportParents(parents []socialPassportParent) (father, mother, guardian socialPassportParent, careOf, guardianPhone string) {
+	hasFather := false
+	hasMother := false
+	hasGuardian := false
+
+	for _, p := range parents {
+		rel := strings.ToLower(strings.TrimSpace(p.Relation))
+		switch {
+		case strings.Contains(rel, "ota") || strings.Contains(rel, "father"):
+			if !hasFather {
+				father = p
+				hasFather = true
+			}
+		case strings.Contains(rel, "ona") || strings.Contains(rel, "mother"):
+			if !hasMother {
+				mother = p
+				hasMother = true
+			}
+		default:
+			if !hasGuardian {
+				guardian = p
+				hasGuardian = true
+			}
+		}
+	}
+
+	switch {
+	case hasFather && hasMother:
+		careOf = "ota-onasi"
+	case hasFather:
+		careOf = "otasi"
+	case hasMother:
+		careOf = "onasi"
+	case hasGuardian:
+		if strings.TrimSpace(guardian.Relation) != "" {
+			careOf = strings.TrimSpace(guardian.Relation)
+		} else {
+			careOf = "vasiy"
+		}
+	}
+
+	if hasGuardian {
+		guardianPhone = strings.TrimSpace(guardian.Phone)
+	}
+	return father, mother, guardian, careOf, guardianPhone
+}
+
+func buildSocialPassportWorkbook(schoolName, academicYear string, classes []socialPassportClassData) *excelize.File {
+	f := excelize.NewFile()
+
+	styleTitle, _ := f.NewStyle(&excelize.Style{
+		Font:      &excelize.Font{Bold: true, Size: 14},
+		Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center"},
+	})
+	styleHeader, _ := f.NewStyle(&excelize.Style{
+		Font: &excelize.Font{Bold: true},
+		Fill: excelize.Fill{Type: "pattern", Color: []string{"#E0E0E0"}, Pattern: 1},
+		Border: []excelize.Border{
+			{Type: "left", Color: "000000", Style: 1},
+			{Type: "top", Color: "000000", Style: 1},
+			{Type: "bottom", Color: "000000", Style: 1},
+			{Type: "right", Color: "000000", Style: 1},
+		},
+		Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center", WrapText: true},
+	})
+	styleBorder, _ := f.NewStyle(&excelize.Style{
+		Border: []excelize.Border{
+			{Type: "left", Color: "000000", Style: 1},
+			{Type: "top", Color: "000000", Style: 1},
+			{Type: "bottom", Color: "000000", Style: 1},
+			{Type: "right", Color: "000000", Style: 1},
+		},
+		Alignment: &excelize.Alignment{Vertical: "center"},
+	})
+
+	headers := []string{
+		"№",
+		"sinf",
+		"Familiya ismi sharifi",
+		"tug'ilgan sanasi",
+		"Metrika  (pasport) seriyasi va raqami",
+		"Yashash manzili",
+		"Otasining familiya va ismi",
+		"Otasining pasport seriya va raqami",
+		"Otasining tel raqami",
+		"Onasi",
+		"Onasining pasport seriya va raqami",
+		"Onasining tel raqami",
+		"Kimning qaramog'ida",
+		"Vasiylikka olingan shaxsning tel raqami",
+		"Ijtimoiy yagona reestrda ruyhatda turishi",
+		"Maktabga kirish sanasi",
+	}
+
+	usedSheets := make(map[string]bool)
+
+	for idx, cls := range classes {
+		sheet := sanitizeExcelSheetName(cls.Name, usedSheets)
+		if idx == 0 {
+			f.SetSheetName("Sheet1", sheet)
+		} else {
+			f.NewSheet(sheet)
+		}
+
+		// Row 1: Title merged across A1:P1
+		f.MergeCell(sheet, "A1", "P1")
+		title := fmt.Sprintf("%s sinf o'quvchilarining ijtimoiy pasporti", cls.Name)
+		if strings.TrimSpace(schoolName) != "" {
+			title = fmt.Sprintf("\"%s\" maktabining o'quvchilarining ijtimoiy pasporti", strings.TrimSpace(schoolName))
+		}
+		f.SetCellValue(sheet, "A1", title)
+		f.SetCellStyle(sheet, "A1", "P1", styleTitle)
+		f.SetRowHeight(sheet, 1, 24)
+
+		// Row 2: Blank separator row
+		// Row 3: 16 column headers
+		for i, h := range headers {
+			cell, _ := excelize.CoordinatesToCellName(i+1, 3)
+			f.SetCellValue(sheet, cell, h)
+		}
+		f.SetCellStyle(sheet, "A3", "P3", styleHeader)
+		f.SetRowHeight(sheet, 3, 32)
+
+		f.SetColWidth(sheet, "A", "A", 5)
+		f.SetColWidth(sheet, "B", "B", 16)
+		f.SetColWidth(sheet, "C", "C", 34)
+		f.SetColWidth(sheet, "D", "D", 14)
+		f.SetColWidth(sheet, "E", "E", 20)
+		f.SetColWidth(sheet, "F", "F", 28)
+		f.SetColWidth(sheet, "G", "G", 32)
+		f.SetColWidth(sheet, "H", "H", 16)
+		f.SetColWidth(sheet, "I", "I", 16)
+		f.SetColWidth(sheet, "J", "J", 32)
+		f.SetColWidth(sheet, "K", "K", 16)
+		f.SetColWidth(sheet, "L", "L", 16)
+		f.SetColWidth(sheet, "M", "M", 16)
+		f.SetColWidth(sheet, "N", "N", 18)
+		f.SetColWidth(sheet, "O", "O", 22)
+		f.SetColWidth(sheet, "P", "P", 16)
+
+		classDisplay := cls.Name
+		if academicYear != "" && !strings.Contains(cls.Name, "/") {
+			classDisplay = fmt.Sprintf("%s %s", cls.Name, academicYear)
+		}
+
+		rowIdx := 4
+		for i, student := range cls.Students {
+			father, mother, _, careOf, guardianPhone := resolveSocialPassportParents(student.Parents)
+
+			f.SetCellValue(sheet, fmt.Sprintf("A%d", rowIdx), i+1)
+			f.SetCellValue(sheet, fmt.Sprintf("B%d", rowIdx), classDisplay)
+			f.SetCellValue(sheet, fmt.Sprintf("C%d", rowIdx), joinNameParts(student.LastName, student.FirstName, student.MiddleName))
+			f.SetCellValue(sheet, fmt.Sprintf("D%d", rowIdx), formatBirthdateDMY(student.Birthdate))
+			f.SetCellValue(sheet, fmt.Sprintf("E%d", rowIdx), student.INA)
+			f.SetCellValue(sheet, fmt.Sprintf("F%d", rowIdx), student.Address)
+
+			f.SetCellValue(sheet, fmt.Sprintf("G%d", rowIdx), joinNameParts(father.LastName, father.FirstName, father.MiddleName))
+			f.SetCellValue(sheet, fmt.Sprintf("H%d", rowIdx), father.Passport)
+			f.SetCellValue(sheet, fmt.Sprintf("I%d", rowIdx), father.Phone)
+
+			f.SetCellValue(sheet, fmt.Sprintf("J%d", rowIdx), joinNameParts(mother.LastName, mother.FirstName, mother.MiddleName))
+			f.SetCellValue(sheet, fmt.Sprintf("K%d", rowIdx), mother.Passport)
+			f.SetCellValue(sheet, fmt.Sprintf("L%d", rowIdx), mother.Phone)
+
+			f.SetCellValue(sheet, fmt.Sprintf("M%d", rowIdx), careOf)
+			f.SetCellValue(sheet, fmt.Sprintf("N%d", rowIdx), guardianPhone)
+			f.SetCellValue(sheet, fmt.Sprintf("O%d", rowIdx), "")
+
+			ed := strings.TrimSpace(student.EnrollmentDate)
+			if len(ed) >= 10 {
+				ed = ed[:10]
+			}
+			f.SetCellValue(sheet, fmt.Sprintf("P%d", rowIdx), ed)
+
+			f.SetCellStyle(sheet, fmt.Sprintf("A%d", rowIdx), fmt.Sprintf("P%d", rowIdx), styleBorder)
+			rowIdx++
+		}
+	}
+
+	return f
+}
+
 func (h *ReportHandler) ExportSocialPassport(c *gin.Context) {
 	tenantDB, exists := c.Get("tenantDB")
 	if !exists {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Database connection not found"})
 		return
 	}
-	db := tenantDB.(*sql.DB)
+	tenantConn := tenantDB.(*sql.DB)
 
-	classIDStr := c.Query("class_id")
-	if classIDStr == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "class_id is required"})
+	classIDsParam := strings.TrimSpace(c.Query("class_ids"))
+	classIDParam := strings.TrimSpace(c.Query("class_id"))
+	if classIDsParam == "" && classIDParam == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "class_id or class_ids is required"})
 		return
 	}
 
-	classID, err := strconv.Atoi(classIDStr)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid class_id"})
-		return
-	}
-
-	var className string
-	err = db.QueryRow("SELECT name FROM classes WHERE id = $1 AND is_deleted = false", classID).Scan(&className)
-	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "Class not found"})
-		return
-	}
-
-	// The report holds passport numbers and phones: only ADMIN and the class's main teacher may export it.
 	role, _ := c.Get("role")
-	if role != "ADMIN" {
+	isAdmin := role == "ADMIN"
+	currentUserID := 0
+	if !isAdmin {
 		userIDVal, _ := c.Get("userID")
 		userIDStr, _ := userIDVal.(string)
-		currentUserID, _ := strconv.Atoi(userIDStr)
-		var isMain bool
-		err = db.QueryRow(`
-			SELECT EXISTS(
-				SELECT 1 FROM class_teachers
-				WHERE class_id = $1 AND teacher_id = $2 AND is_main_teacher = true AND is_deleted = false
-			)
-		`, classID, currentUserID).Scan(&isMain)
-		if err != nil || !isMain {
-			c.JSON(http.StatusForbidden, gin.H{"error": "Ruxsat berilmagan: siz ushbu sinf rahbari emassiz"})
+		currentUserID, _ = strconv.Atoi(userIDStr)
+	}
+
+	exportAll := strings.EqualFold(classIDsParam, "all") || strings.EqualFold(classIDParam, "all")
+	var selectedClasses []socialPassportClassData
+
+	if exportAll {
+		var classRows *sql.Rows
+		var err error
+		if isAdmin {
+			classRows, err = tenantConn.Query(`
+				SELECT id, name FROM classes
+				WHERE is_deleted = false
+				ORDER BY level ASC, name ASC
+			`)
+		} else {
+			classRows, err = tenantConn.Query(`
+				SELECT c.id, c.name
+				FROM classes c
+				JOIN class_teachers ct ON ct.class_id = c.id
+				WHERE c.is_deleted = false
+				  AND ct.teacher_id = $1
+				  AND ct.is_main_teacher = true
+				  AND ct.is_deleted = false
+				ORDER BY c.level ASC, c.name ASC
+			`, currentUserID)
+		}
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to query classes"})
+			return
+		}
+		defer classRows.Close()
+		for classRows.Next() {
+			var cls socialPassportClassData
+			if err := classRows.Scan(&cls.ID, &cls.Name); err == nil {
+				selectedClasses = append(selectedClasses, cls)
+			}
+		}
+		if len(selectedClasses) == 0 {
+			c.JSON(http.StatusNotFound, gin.H{"error": "No classes found"})
+			return
+		}
+	} else {
+		rawIDs := classIDsParam
+		if rawIDs == "" {
+			rawIDs = classIDParam
+		}
+		seen := make(map[int]bool)
+		var requestedIDs []int
+		for _, part := range strings.Split(rawIDs, ",") {
+			p := strings.TrimSpace(part)
+			if p == "" {
+				continue
+			}
+			id, err := strconv.Atoi(p)
+			if err != nil || id <= 0 {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid class_id"})
+				return
+			}
+			if !seen[id] {
+				seen[id] = true
+				requestedIDs = append(requestedIDs, id)
+			}
+		}
+		if len(requestedIDs) == 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid class_id"})
+			return
+		}
+
+		// The report holds passport numbers and phones: only ADMIN and the class's main teacher may export it.
+		if !isAdmin {
+			var allowedCount int
+			err := tenantConn.QueryRow(`
+				SELECT COUNT(DISTINCT class_id)
+				FROM class_teachers
+				WHERE class_id = ANY($1)
+				  AND teacher_id = $2
+				  AND is_main_teacher = true
+				  AND is_deleted = false
+			`, pq.Array(requestedIDs), currentUserID).Scan(&allowedCount)
+			if err != nil || allowedCount < len(requestedIDs) {
+				c.JSON(http.StatusForbidden, gin.H{"error": "Ruxsat berilmagan: siz ushbu sinf rahbari emassiz"})
+				return
+			}
+		}
+
+		classRows, err := tenantConn.Query(`
+			SELECT id, name FROM classes
+			WHERE id = ANY($1) AND is_deleted = false
+			ORDER BY level ASC, name ASC
+		`, pq.Array(requestedIDs))
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to query classes"})
+			return
+		}
+		defer classRows.Close()
+		for classRows.Next() {
+			var cls socialPassportClassData
+			if err := classRows.Scan(&cls.ID, &cls.Name); err == nil {
+				selectedClasses = append(selectedClasses, cls)
+			}
+		}
+		if len(selectedClasses) == 0 {
+			c.JSON(http.StatusNotFound, gin.H{"error": "Class not found"})
 			return
 		}
 	}
 
+	classIDList := make([]int, 0, len(selectedClasses))
+	classIdxByID := make(map[int]int, len(selectedClasses))
+	for i, cls := range selectedClasses {
+		classIDList = append(classIDList, cls.ID)
+		classIdxByID[cls.ID] = i
+	}
+
 	query := `
 		SELECT 
+			s.class_id,
 			s.id AS student_id,
 			u.first_name, u.last_name, u.middle_name,
 			s.ina, s.address, s.birthdate, s.enrollment_date,
@@ -87,49 +423,27 @@ func (h *ReportHandler) ExportSocialPassport(c *gin.Context) {
 		JOIN users u ON s.user_id = u.id
 		LEFT JOIN student_parents sp ON s.id = sp.student_id
 		LEFT JOIN users pu ON sp.parent_id = pu.id AND pu.is_deleted = false
-		WHERE s.class_id = $1 AND s.is_deleted = false AND u.is_deleted = false
-		ORDER BY u.last_name, u.first_name, s.id
+		WHERE s.class_id = ANY($1) AND s.is_deleted = false AND u.is_deleted = false
+		ORDER BY s.class_id, u.last_name, u.first_name, s.id
 	`
-	rows, err := db.Query(query, classID)
+	rows, err := tenantConn.Query(query, pq.Array(classIDList))
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to query students"})
 		return
 	}
 	defer rows.Close()
 
-	type ParentInfo struct {
-		FirstName  string
-		LastName   string
-		MiddleName string
-		Passport   string
-		Phone      string
-		Relation   string
-	}
-
-	type StudentInfo struct {
-		ID             int
-		FirstName      string
-		LastName       string
-		MiddleName     string
-		INA            string
-		Address        string
-		Birthdate      string
-		EnrollmentDate string
-		Parents        []ParentInfo
-	}
-
-	studentMap := make(map[int]*StudentInfo)
-	var studentOrder []int
+	studentMap := make(map[int]*socialPassportStudent)
 
 	for rows.Next() {
-		var sID int
+		var cID, sID int
 		var sFirst, sLast string
 		var sMiddle, sINA, sAddress, sBirthdate, sEnrollmentDate *string
 		var pID *int
 		var pFirst, pLast, pMiddle, pPassport, pPhone, pRelation *string
 
 		err := rows.Scan(
-			&sID, &sFirst, &sLast, &sMiddle,
+			&cID, &sID, &sFirst, &sLast, &sMiddle,
 			&sINA, &sAddress, &sBirthdate, &sEnrollmentDate,
 			&pID, &pFirst, &pLast, &pMiddle,
 			&pPassport, &pPhone, &pRelation,
@@ -138,8 +452,9 @@ func (h *ReportHandler) ExportSocialPassport(c *gin.Context) {
 			continue
 		}
 
-		if _, ok := studentMap[sID]; !ok {
-			studentMap[sID] = &StudentInfo{
+		st, ok := studentMap[sID]
+		if !ok {
+			st = &socialPassportStudent{
 				ID:             sID,
 				FirstName:      sFirst,
 				LastName:       sLast,
@@ -149,11 +464,14 @@ func (h *ReportHandler) ExportSocialPassport(c *gin.Context) {
 				Birthdate:      safeString(sBirthdate),
 				EnrollmentDate: safeString(sEnrollmentDate),
 			}
-			studentOrder = append(studentOrder, sID)
+			studentMap[sID] = st
+			if idx, exists := classIdxByID[cID]; exists {
+				selectedClasses[idx].Students = append(selectedClasses[idx].Students, st)
+			}
 		}
 
 		if pID != nil {
-			studentMap[sID].Parents = append(studentMap[sID].Parents, ParentInfo{
+			st.Parents = append(st.Parents, socialPassportParent{
 				FirstName:  safeString(pFirst),
 				LastName:   safeString(pLast),
 				MiddleName: safeString(pMiddle),
@@ -164,111 +482,26 @@ func (h *ReportHandler) ExportSocialPassport(c *gin.Context) {
 		}
 	}
 
-	f := excelize.NewFile()
-	sheet := "Ijtimoiy pasport"
-	f.SetSheetName("Sheet1", sheet)
-
-	f.MergeCell(sheet, "A1", "O1")
-	f.SetCellValue(sheet, "A1", fmt.Sprintf("%s sinf o'quvchilarining ijtimoiy pasporti", className))
-	
-	styleTitle, _ := f.NewStyle(&excelize.Style{
-		Font:      &excelize.Font{Bold: true, Size: 14},
-		Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center"},
-	})
-	f.SetCellStyle(sheet, "A1", "O1", styleTitle)
-
-	headers := []string{
-		"T/r", "Sinf", "Familiyasi", "Ismi", "Sharifi", "Tug'ilgan sana",
-		"Metrika / Pasport", "Yashash manzili", "Otasi F.I.Sh", "Otasi Pasport", "Otasi Tel",
-		"Onasi F.I.Sh", "Onasi Pasport", "Onasi Tel", "Maktabga kirish sanasi",
+	schoolName := ""
+	schoolID := c.GetString("currentSchoolID")
+	if schoolID == "" {
+		schoolID = c.GetString("schoolID")
+	}
+	if schoolID != "" && db.CentralDB != nil {
+		_ = db.CentralDB.QueryRow("SELECT name FROM schools WHERE id = $1 AND is_deleted = false", schoolID).Scan(&schoolName)
 	}
 
-	for i, h := range headers {
-		cell, _ := excelize.CoordinatesToCellName(i+1, 2)
-		f.SetCellValue(sheet, cell, h)
+	f := buildSocialPassportWorkbook(schoolName, currentAcademicYear(time.Now()), selectedClasses)
+
+	var fileName string
+	if len(selectedClasses) == 1 {
+		fileName = fmt.Sprintf("ijtimoiy_pasport_%s.xlsx", selectedClasses[0].Name)
+	} else if exportAll {
+		fileName = "ijtimoiy_pasport_barcha_sinflar.xlsx"
+	} else {
+		fileName = fmt.Sprintf("ijtimoiy_pasport_%d_sinf.xlsx", len(selectedClasses))
 	}
 
-	styleHeader, _ := f.NewStyle(&excelize.Style{
-		Font:      &excelize.Font{Bold: true},
-		Fill:      excelize.Fill{Type: "pattern", Color: []string{"#E0E0E0"}, Pattern: 1},
-		Border:    []excelize.Border{{Type: "left", Color: "000000", Style: 1}, {Type: "top", Color: "000000", Style: 1}, {Type: "bottom", Color: "000000", Style: 1}, {Type: "right", Color: "000000", Style: 1}},
-		Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center", WrapText: true},
-	})
-	f.SetCellStyle(sheet, "A2", "O2", styleHeader)
-
-	f.SetColWidth(sheet, "A", "A", 5)
-	f.SetColWidth(sheet, "B", "B", 10)
-	f.SetColWidth(sheet, "C", "D", 20)
-	f.SetColWidth(sheet, "E", "G", 15)
-	f.SetColWidth(sheet, "H", "H", 30)
-	f.SetColWidth(sheet, "I", "I", 25)
-	f.SetColWidth(sheet, "J", "K", 15)
-	f.SetColWidth(sheet, "L", "L", 25)
-	f.SetColWidth(sheet, "M", "O", 15)
-
-	rowIdx := 3
-	styleBorder, _ := f.NewStyle(&excelize.Style{
-		Border: []excelize.Border{{Type: "left", Color: "000000", Style: 1}, {Type: "top", Color: "000000", Style: 1}, {Type: "bottom", Color: "000000", Style: 1}, {Type: "right", Color: "000000", Style: 1}},
-	})
-
-	for i, sID := range studentOrder {
-		student := studentMap[sID]
-		f.SetCellValue(sheet, fmt.Sprintf("A%d", rowIdx), i+1)
-		f.SetCellValue(sheet, fmt.Sprintf("B%d", rowIdx), className)
-		f.SetCellValue(sheet, fmt.Sprintf("C%d", rowIdx), student.LastName)
-		f.SetCellValue(sheet, fmt.Sprintf("D%d", rowIdx), student.FirstName)
-		f.SetCellValue(sheet, fmt.Sprintf("E%d", rowIdx), student.MiddleName)
-		
-		bd := student.Birthdate
-		if len(bd) >= 10 {
-			bd = bd[:10]
-		}
-		f.SetCellValue(sheet, fmt.Sprintf("F%d", rowIdx), bd)
-		f.SetCellValue(sheet, fmt.Sprintf("G%d", rowIdx), student.INA)
-		f.SetCellValue(sheet, fmt.Sprintf("H%d", rowIdx), student.Address)
-
-		var father, mother ParentInfo
-		for _, p := range student.Parents {
-			rel := strings.ToLower(p.Relation)
-			if strings.Contains(rel, "ota") || strings.Contains(rel, "father") {
-				father = p
-			} else if strings.Contains(rel, "ona") || strings.Contains(rel, "mother") {
-				mother = p
-			} else {
-				if father.FirstName == "" {
-					father = p
-				}
-			}
-		}
-		
-		fatherName := ""
-		if father.FirstName != "" {
-			fatherName = fmt.Sprintf("%s %s %s", father.LastName, father.FirstName, father.MiddleName)
-		}
-		motherName := ""
-		if mother.FirstName != "" {
-			motherName = fmt.Sprintf("%s %s %s", mother.LastName, mother.FirstName, mother.MiddleName)
-		}
-
-		f.SetCellValue(sheet, fmt.Sprintf("I%d", rowIdx), strings.TrimSpace(fatherName))
-		f.SetCellValue(sheet, fmt.Sprintf("J%d", rowIdx), father.Passport)
-		f.SetCellValue(sheet, fmt.Sprintf("K%d", rowIdx), father.Phone)
-		
-		f.SetCellValue(sheet, fmt.Sprintf("L%d", rowIdx), strings.TrimSpace(motherName))
-		f.SetCellValue(sheet, fmt.Sprintf("M%d", rowIdx), mother.Passport)
-		f.SetCellValue(sheet, fmt.Sprintf("N%d", rowIdx), mother.Phone)
-
-		ed := student.EnrollmentDate
-		if len(ed) >= 10 {
-			ed = ed[:10]
-		}
-		f.SetCellValue(sheet, fmt.Sprintf("O%d", rowIdx), ed)
-
-		f.SetCellStyle(sheet, fmt.Sprintf("A%d", rowIdx), fmt.Sprintf("O%d", rowIdx), styleBorder)
-		rowIdx++
-	}
-
-	fileName := fmt.Sprintf("ijtimoiy_pasport_%s.xlsx", className)
 	c.Header("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 	c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", fileName))
 
