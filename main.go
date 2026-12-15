@@ -6,6 +6,7 @@ import (
 	"log"
 	"time"
 
+	"github.com/farzandim/backend/internal/analytics"
 	"github.com/farzandim/backend/internal/cache"
 	"github.com/farzandim/backend/internal/config"
 	"github.com/farzandim/backend/internal/db"
@@ -37,6 +38,10 @@ func main() {
 	if err := db.TenantConnManager.MigrateAllTenants(cfg.PGRootURL); err != nil {
 		log.Fatal("Tenant migrations failed; refusing to serve requests. Check database migration logs.")
 	}
+
+	// Start zero-lag usage analytics background aggregator
+	analytics.InitTracker()
+	defer analytics.StopTracker()
 
 	// Load and start telegram bots for all configured schools from central database
 	log.Println("Starting Telegram Bots for schools...")
@@ -90,6 +95,7 @@ func main() {
 	lessonPlanHandler := handlers.NewLessonPlanHandler()
 	reportHandler := handlers.NewReportHandler()
 	qorovulHandler := handlers.NewQorovulHandler()
+	analyticsHandler := handlers.NewAnalyticsHandler()
 
 	// 4. Initialize web server router
 	r := gin.Default()
@@ -117,6 +123,9 @@ func main() {
 		superAdminGroup.GET("/schools/:id/admins", schoolHandler.ListSchoolAdmins)
 		superAdminGroup.POST("/schools/:id/admins", schoolHandler.CreateSchoolAdmin)
 		superAdminGroup.POST("/settings/change-password", authHandler.ChangePassword)
+		superAdminGroup.GET("/analytics/filters", analyticsHandler.GetFilters)
+		superAdminGroup.GET("/analytics/overview", analyticsHandler.GetOverview)
+		superAdminGroup.GET("/analytics/drilldown", analyticsHandler.GetDrilldown)
 	}
 
 	// Public endpoints (Schools discovery & Refresh token)
@@ -145,6 +154,7 @@ func main() {
 	authTenantGroup.Use(middleware.AuthMiddleware(cfg.JWTSecret))
 	authTenantGroup.Use(middleware.TenantMiddleware())
 	authTenantGroup.Use(middleware.QoSMiddleware())
+	authTenantGroup.Use(middleware.UsageTrackerMiddleware())
 	{
 		authTenantGroup.GET("/classes", classHandler.ListClasses)
 		authTenantGroup.POST("/classes", middleware.RequireRole("ADMIN"), classHandler.CreateClass)

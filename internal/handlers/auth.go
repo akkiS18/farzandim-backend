@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/farzandim/backend/internal/analytics"
 	"github.com/farzandim/backend/internal/audit"
 	"github.com/farzandim/backend/internal/db"
 	"github.com/farzandim/backend/internal/middleware"
@@ -552,6 +553,7 @@ func (h *AuthHandler) LoginTenantUser(c *gin.Context) {
 	}
 
 	schoolName, schoolSubdomain := db.FindSchoolMetaByID(schoolID)
+	analytics.TrackLogin(schoolID, userID, roleName)
 
 	c.JSON(http.StatusOK, gin.H{
 		"token":         token,
@@ -968,6 +970,8 @@ func (h *AuthHandler) RedeemParentAccessCode(c *gin.Context) {
 	if resolved.Phone != "" {
 		phonePtr = &resolved.Phone
 	}
+
+	analytics.TrackLogin(resolved.SchoolID, resolved.ParentID, "PARENT")
 
 	c.JSON(http.StatusOK, gin.H{
 		"token":         token,
