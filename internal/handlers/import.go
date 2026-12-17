@@ -2455,7 +2455,7 @@ func (h *ImportHandler) BatchImportStudentsSmart(c *gin.Context) {
 				MiddleName:   pMiddlePtr,
 				Passport:     pDocPtr,
 				Phone:        phone,
-				Password:     "123",
+				Password:     "123456",
 				RelationType: relType,
 				StudentID:    &studentID,
 			})
