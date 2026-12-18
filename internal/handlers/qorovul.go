@@ -118,6 +118,48 @@ type SaveQorovulSettingsRequest struct {
 	IsEnabled     *bool  `json:"is_enabled"`
 }
 
+func resolveQorovulTypeID(requested *int, existing sql.NullInt64, orgChanged bool, types []services.QorovulType, shortNameMatch string, nameKeywords []string) *int {
+	validIDs := make(map[int]bool, len(types))
+	for _, t := range types {
+		if !t.Deleted {
+			validIDs[t.ID] = true
+		}
+	}
+	isValid := func(id int) bool {
+		if len(validIDs) == 0 {
+			return true
+		}
+		return validIDs[id]
+	}
+
+	if requested != nil && *requested > 0 && isValid(*requested) {
+		v := *requested
+		return &v
+	}
+	if !orgChanged && existing.Valid && existing.Int64 > 0 && isValid(int(existing.Int64)) {
+		v := int(existing.Int64)
+		return &v
+	}
+	for _, t := range types {
+		if t.Deleted {
+			continue
+		}
+		sn := strings.ToLower(t.ShortName)
+		nm := strings.ToLower(t.Name)
+		if sn == shortNameMatch {
+			v := t.ID
+			return &v
+		}
+		for _, kw := range nameKeywords {
+			if strings.Contains(nm, kw) {
+				v := t.ID
+				return &v
+			}
+		}
+	}
+	return nil
+}
+
 // SaveSettings validates credentials against Qorovul API, detects org/types, and saves settings.
 func (h *QorovulHandler) SaveSettings(c *gin.Context) {
 	var req SaveQorovulSettingsRequest
@@ -132,15 +174,15 @@ func (h *QorovulHandler) SaveSettings(c *gin.Context) {
 	// Load existing row if any so password can be kept when editing only typeId
 	var existingID int
 	var existingUsername, existingPassword string
-	var existingTypeID, existingTeacherTypeID sql.NullInt64
+	var existingOrgID, existingTypeID, existingTeacherTypeID sql.NullInt64
 	var existingEnabled bool
 	rowExists := false
 
 	err := dbConn.QueryRow(`
-		SELECT id, username, password, student_type_id, teacher_type_id, is_enabled
+		SELECT id, username, password, organization_id, student_type_id, teacher_type_id, is_enabled
 		FROM qorovul_settings
 		ORDER BY id ASC LIMIT 1
-	`).Scan(&existingID, &existingUsername, &existingPassword, &existingTypeID, &existingTeacherTypeID, &existingEnabled)
+	`).Scan(&existingID, &existingUsername, &existingPassword, &existingOrgID, &existingTypeID, &existingTeacherTypeID, &existingEnabled)
 	if err == nil {
 		rowExists = true
 	}
@@ -176,53 +218,24 @@ func (h *QorovulHandler) SaveSettings(c *gin.Context) {
 		orgName = profile.Name
 	}
 
-	// Resolve student_type_id
-	var studentTypeID *int
-	if req.StudentTypeID != nil && *req.StudentTypeID > 0 {
-		studentTypeID = req.StudentTypeID
-	} else if existingTypeID.Valid {
-		v := int(existingTypeID.Int64)
-		studentTypeID = &v
-	} else {
-		for _, t := range types {
-			if t.Deleted {
-				continue
-			}
-			sn := strings.ToLower(t.ShortName)
-			nm := strings.ToLower(t.Name)
-			if sn == "students" || strings.Contains(nm, "quvchi") || strings.Contains(nm, "ученик") {
-				v := t.ID
-				studentTypeID = &v
-				break
-			}
-		}
-	}
+	orgChanged := rowExists && (
+		(existingOrgID.Valid && orgID != nil && int(existingOrgID.Int64) != *orgID) ||
+			(existingUsername != "" && !strings.EqualFold(strings.TrimSpace(existingUsername), username)))
 
-	// Resolve teacher_type_id
-	var teacherTypeID *int
-	if req.TeacherTypeID != nil && *req.TeacherTypeID > 0 {
-		teacherTypeID = req.TeacherTypeID
-	} else if existingTeacherTypeID.Valid {
-		v := int(existingTeacherTypeID.Int64)
-		teacherTypeID = &v
-	} else {
-		for _, t := range types {
-			if t.Deleted {
-				continue
-			}
-			sn := strings.ToLower(t.ShortName)
-			nm := strings.ToLower(t.Name)
-			if sn == "teachers" || strings.Contains(nm, "qituvchi") || strings.Contains(nm, "учител") {
-				v := t.ID
-				teacherTypeID = &v
-				break
-			}
-		}
-	}
+	// Resolve student_type_id and teacher_type_id against the active organization's types.
+	studentTypeID := resolveQorovulTypeID(req.StudentTypeID, existingTypeID, orgChanged, types, "students", []string{"quvchi", "ученик"})
+	teacherTypeID := resolveQorovulTypeID(req.TeacherTypeID, existingTeacherTypeID, orgChanged, types, "teachers", []string{"qituvchi", "учител"})
 
 	isEnabled := true
 	if req.IsEnabled != nil {
 		isEnabled = *req.IsEnabled
+	}
+
+	if orgChanged {
+		// Clear stale person mappings and gate logs belonging to the previous Qorovul organization.
+		_, _ = dbConn.Exec(`UPDATE students SET qorovul_person_id = NULL, qorovul_photo_url = NULL WHERE qorovul_person_id IS NOT NULL`)
+		_, _ = dbConn.Exec(`UPDATE users SET qorovul_person_id = NULL, qorovul_photo_url = NULL WHERE qorovul_person_id IS NOT NULL`)
+		_, _ = dbConn.Exec(`DELETE FROM gate_attendance_logs`)
 	}
 
 	if rowExists {
