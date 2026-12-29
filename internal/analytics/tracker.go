@@ -161,6 +161,8 @@ type UsageEvent struct {
 	UserID          int
 	Role            string
 	FeatureCode     string
+	Method          string
+	RoutePath       string
 	TargetClassID   int
 	TargetStudentID int
 	OccurredAt      time.Time
@@ -334,12 +336,29 @@ type userDailyAgg struct {
 	LastSeenAt   time.Time
 }
 
+type endpointDailyKey struct {
+	SchoolID     string
+	ActivityDate string
+	UserID       int
+	Method       string
+	RoutePath    string
+}
+
+type endpointDailyAgg struct {
+	UserRole     string
+	FeatureCode  string
+	RequestCount int
+	FirstSeenAt  time.Time
+	LastSeenAt   time.Time
+}
+
 // Tracker collects usage events without blocking request threads and flushes
 // deduplicated daily summaries to CentralDB in batches.
 type Tracker struct {
 	ch           chan UsageEvent
 	dailyBuf     map[dailyKey]*dailyAgg
 	userBuf      map[userDailyKey]*userDailyAgg
+	endpointBuf  map[endpointDailyKey]*endpointDailyAgg
 	lastUserSeen map[userDailyKey]time.Time
 	lastFeatSeen map[dailyKey]time.Time
 	resolver     identityResolver
@@ -362,6 +381,7 @@ func newTracker(resolver identityResolver) *Tracker {
 		ch:           make(chan UsageEvent, channelBufferSize),
 		dailyBuf:     make(map[dailyKey]*dailyAgg),
 		userBuf:      make(map[userDailyKey]*userDailyAgg),
+		endpointBuf:  make(map[endpointDailyKey]*endpointDailyAgg),
 		lastUserSeen: make(map[userDailyKey]time.Time),
 		lastFeatSeen: make(map[dailyKey]time.Time),
 		resolver:     resolver,
@@ -605,6 +625,44 @@ func (t *Tracker) processEvent(ev UsageEvent) {
 			da.LastSeenAt = tsUTC
 		}
 	}
+
+	// 3. Per-user daily endpoint breakdown (when HTTP method & route path are provided)
+	method := strings.ToUpper(strings.TrimSpace(ev.Method))
+	routePath := strings.TrimSpace(ev.RoutePath)
+	if method != "" && routePath != "" {
+		if len(method) > 10 {
+			method = method[:10]
+		}
+		if len(routePath) > 180 {
+			routePath = routePath[:180]
+		}
+		ek := endpointDailyKey{
+			SchoolID:     ev.SchoolID,
+			ActivityDate: actDate,
+			UserID:       ev.UserID,
+			Method:       method,
+			RoutePath:    routePath,
+		}
+		ea, ok := t.endpointBuf[ek]
+		if !ok {
+			ea = &endpointDailyAgg{
+				UserRole:    role,
+				FeatureCode: ev.FeatureCode,
+				FirstSeenAt: tsUTC,
+				LastSeenAt:  tsUTC,
+			}
+			t.endpointBuf[ek] = ea
+		}
+		ea.UserRole = role
+		ea.FeatureCode = ev.FeatureCode
+		ea.RequestCount++
+		if tsUTC.Before(ea.FirstSeenAt) {
+			ea.FirstSeenAt = tsUTC
+		}
+		if tsUTC.After(ea.LastSeenAt) {
+			ea.LastSeenAt = tsUTC
+		}
+	}
 }
 
 func (t *Tracker) flush() {
@@ -620,14 +678,16 @@ func (t *Tracker) flush() {
 		}
 	}
 
-	if len(t.dailyBuf) == 0 && len(t.userBuf) == 0 {
+	if len(t.dailyBuf) == 0 && len(t.userBuf) == 0 && len(t.endpointBuf) == 0 {
 		return
 	}
 
 	dailySnap := t.dailyBuf
 	userSnap := t.userBuf
+	endpointSnap := t.endpointBuf
 	t.dailyBuf = make(map[dailyKey]*dailyAgg)
 	t.userBuf = make(map[userDailyKey]*userDailyAgg)
+	t.endpointBuf = make(map[endpointDailyKey]*endpointDailyAgg)
 
 	if db.CentralDB == nil {
 		return
@@ -641,6 +701,9 @@ func (t *Tracker) flush() {
 	}
 	if err := flushDailyStats(ctx, dailySnap); err != nil {
 		log.Printf("[Analytics] Failed to flush usage_daily_stats (%d rows): %v", len(dailySnap), err)
+	}
+	if err := flushEndpointDaily(ctx, endpointSnap); err != nil {
+		log.Printf("[Analytics] Failed to flush usage_user_endpoint_daily (%d rows): %v", len(endpointSnap), err)
 	}
 }
 
@@ -731,6 +794,83 @@ func flushDailyStats(ctx context.Context, snap map[dailyKey]*dailyAgg) error {
 			visit_count = usage_daily_stats.visit_count + EXCLUDED.visit_count,
 			first_seen_at = LEAST(usage_daily_stats.first_seen_at, EXCLUDED.first_seen_at),
 			last_seen_at = GREATEST(usage_daily_stats.last_seen_at, EXCLUDED.last_seen_at)`)
+
+		if _, err := db.CentralDB.ExecContext(ctx, sb.String(), args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+var ensureEndpointTableOnce sync.Once
+
+func ensureEndpointTable(ctx context.Context) {
+	ensureEndpointTableOnce.Do(func() {
+		if db.CentralDB == nil {
+			return
+		}
+		_, _ = db.CentralDB.ExecContext(ctx, `
+			CREATE TABLE IF NOT EXISTS usage_user_endpoint_daily (
+				school_id UUID NOT NULL REFERENCES schools(id) ON DELETE CASCADE,
+				activity_date DATE NOT NULL,
+				user_id INTEGER NOT NULL,
+				user_role VARCHAR(32) NOT NULL,
+				feature_code VARCHAR(40) NOT NULL,
+				http_method VARCHAR(10) NOT NULL,
+				route_path VARCHAR(180) NOT NULL,
+				request_count INTEGER NOT NULL DEFAULT 0,
+				first_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+				last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+				PRIMARY KEY (school_id, activity_date, user_id, http_method, route_path)
+			);
+			CREATE INDEX IF NOT EXISTS idx_usage_endpoint_daily_lookup
+				ON usage_user_endpoint_daily (school_id, activity_date, user_id);
+		`)
+	})
+}
+
+func flushEndpointDaily(ctx context.Context, snap map[endpointDailyKey]*endpointDailyAgg) error {
+	if len(snap) == 0 {
+		return nil
+	}
+	ensureEndpointTable(ctx)
+
+	type item struct {
+		k endpointDailyKey
+		v *endpointDailyAgg
+	}
+	items := make([]item, 0, len(snap))
+	for k, v := range snap {
+		items = append(items, item{k: k, v: v})
+	}
+
+	for start := 0; start < len(items); start += upsertChunkSize {
+		end := start + upsertChunkSize
+		if end > len(items) {
+			end = len(items)
+		}
+		chunk := items[start:end]
+
+		var sb strings.Builder
+		sb.WriteString(`INSERT INTO usage_user_endpoint_daily (school_id, activity_date, user_id, user_role, feature_code, http_method, route_path, request_count, first_seen_at, last_seen_at) VALUES `)
+		args := make([]interface{}, 0, len(chunk)*10)
+		for i, it := range chunk {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			base := i * 10
+			sb.WriteString(fmt.Sprintf("($%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d)",
+				base+1, base+2, base+3, base+4, base+5, base+6, base+7, base+8, base+9, base+10))
+			args = append(args, it.k.SchoolID, it.k.ActivityDate, it.k.UserID, it.v.UserRole,
+				it.v.FeatureCode, it.k.Method, it.k.RoutePath, it.v.RequestCount,
+				it.v.FirstSeenAt, it.v.LastSeenAt)
+		}
+		sb.WriteString(` ON CONFLICT (school_id, activity_date, user_id, http_method, route_path) DO UPDATE SET
+			user_role = EXCLUDED.user_role,
+			feature_code = EXCLUDED.feature_code,
+			request_count = usage_user_endpoint_daily.request_count + EXCLUDED.request_count,
+			first_seen_at = LEAST(usage_user_endpoint_daily.first_seen_at, EXCLUDED.first_seen_at),
+			last_seen_at = GREATEST(usage_user_endpoint_daily.last_seen_at, EXCLUDED.last_seen_at)`)
 
 		if _, err := db.CentralDB.ExecContext(ctx, sb.String(), args...); err != nil {
 			return err

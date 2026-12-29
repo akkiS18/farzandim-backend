@@ -1476,3 +1476,471 @@ func (h *AnalyticsHandler) drilldownUsers(c *gin.Context, f *analyticsFilters, t
 		"items": paged,
 	})
 }
+
+func analyticsRoleLabelUZ(role string) string {
+	switch strings.ToUpper(strings.TrimSpace(role)) {
+	case "PARENT":
+		return "Ota-ona"
+	case "STUDENT":
+		return "O'quvchi"
+	case "MAIN_TEACHER":
+		return "Sinf rahbari"
+	case "SUBJECT_TEACHER":
+		return "Fan o'qituvchisi"
+	case "ADMIN":
+		return "Admin"
+	default:
+		return role
+	}
+}
+
+type tenantUserIdentity struct {
+	FullName string
+	Phone    string
+	Role     string
+}
+
+func fetchTenantUserIdentities(schoolID string, userIDs []int) map[int]tenantUserIdentity {
+	res := make(map[int]tenantUserIdentity, len(userIDs))
+	if len(userIDs) == 0 || db.TenantConnManager == nil {
+		return res
+	}
+	tDB, err := db.TenantConnManager.GetTenantDB(schoolID)
+	if err != nil || tDB == nil {
+		return res
+	}
+
+	placeholders := make([]string, len(userIDs))
+	args := make([]interface{}, len(userIDs))
+	for i, uid := range userIDs {
+		placeholders[i] = fmt.Sprintf("$%d", i+1)
+		args[i] = uid
+	}
+	q := `
+		SELECT u.id,
+		       TRIM(CONCAT_WS(' ', u.last_name, u.first_name, NULLIF(u.middle_name, ''))) AS full_name,
+		       COALESCE(u.phone, ''),
+		       COALESCE(r.name, '')
+		FROM users u
+		LEFT JOIN roles r ON r.id = u.role_id
+		WHERE u.id IN (` + strings.Join(placeholders, ",") + `)
+	`
+	rows, err := tDB.Query(q, args...)
+	if err != nil {
+		return res
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var uid int
+		var id tenantUserIdentity
+		if rows.Scan(&uid, &id.FullName, &id.Phone, &id.Role) == nil {
+			res[uid] = id
+		}
+	}
+	return res
+}
+
+// GetDayUsers returns all active users and their request/visit counts for a single date (YYYY-MM-DD).
+// Supports both single-school and all-schools views while honoring active role/class/student/feature filters.
+func (h *AnalyticsHandler) GetDayUsers(c *gin.Context) {
+	dateStr := strings.TrimSpace(c.Query("date"))
+	if _, err := time.Parse("2006-01-02", dateStr); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Noto'g'ri date formati (YYYY-MM-DD kutilmoqda)"})
+		return
+	}
+
+	schoolID := strings.TrimSpace(c.Query("school_id"))
+	if schoolID != "" {
+		if _, err := uuid.Parse(schoolID); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Noto'g'ri school_id UUID formati"})
+			return
+		}
+	}
+	role := strings.ToUpper(strings.TrimSpace(c.Query("role")))
+	if role != "" && !isAllowedRole(role) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Noto'g'ri role filtri"})
+		return
+	}
+	var classID, studentID int
+	if raw := strings.TrimSpace(c.Query("class_id")); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+			classID = v
+		}
+	}
+	if raw := strings.TrimSpace(c.Query("student_id")); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+			studentID = v
+		}
+	}
+	feature := strings.ToUpper(strings.TrimSpace(c.Query("feature")))
+	if feature != "" && !analytics.IsValidFeature(feature) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Noto'g'ri feature filtri"})
+		return
+	}
+
+	f := &analyticsFilters{
+		StartDate: dateStr,
+		EndDate:   dateStr,
+		SchoolID:  schoolID,
+		Role:      role,
+		ClassID:   classID,
+		StudentID: studentID,
+		Feature:   feature,
+	}
+
+	type dayUserKey struct {
+		SchoolID string
+		UserID   int
+	}
+	type dayUserRow struct {
+		SchoolID        string     `json:"school_id"`
+		SchoolName      string     `json:"school_name"`
+		UserID          int        `json:"user_id"`
+		FullName        string     `json:"full_name"`
+		Phone           string     `json:"phone"`
+		Role            string     `json:"role"`
+		RoleLabel       string     `json:"role_label"`
+		Requests        int        `json:"requests"`
+		Visits          int        `json:"visits"`
+		TopFeature      string     `json:"top_feature"`
+		TopFeatureLabel string     `json:"top_feature_label"`
+		FirstSeenAt     *time.Time `json:"first_seen_at"`
+		LastSeenAt      *time.Time `json:"last_seen_at"`
+	}
+
+	rowMap := make(map[dayUserKey]*dayUserRow)
+	simpleMode := f.ClassID == 0 && f.StudentID == 0 && f.Feature == ""
+
+	if simpleMode {
+		where, args := buildUserDailyWhere(f, dateStr, dateStr)
+		rows, err := db.CentralDB.Query(`
+			SELECT school_id::text, user_id, user_role,
+			       COALESCE(SUM(request_count), 0),
+			       COALESCE(SUM(session_count), 0),
+			       MIN(first_seen_at),
+			       MAX(last_seen_at)
+			FROM usage_user_daily
+			WHERE `+where+`
+			GROUP BY school_id, user_id, user_role
+		`, args...)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Kunlik foydalanuvchilarni yuklab bo'lmadi"})
+			return
+		}
+		for rows.Next() {
+			var sid, urole string
+			var uid, reqs, visits int
+			var firstT, lastT sql.NullTime
+			if rows.Scan(&sid, &uid, &urole, &reqs, &visits, &firstT, &lastT) == nil {
+				k := dayUserKey{SchoolID: sid, UserID: uid}
+				item := &dayUserRow{
+					SchoolID:  sid,
+					UserID:    uid,
+					Role:      urole,
+					RoleLabel: analyticsRoleLabelUZ(urole),
+					Requests:  reqs,
+					Visits:    visits,
+				}
+				if firstT.Valid {
+					tc := firstT.Time
+					item.FirstSeenAt = &tc
+				}
+				if lastT.Valid {
+					tc := lastT.Time
+					item.LastSeenAt = &tc
+				}
+				rowMap[k] = item
+			}
+		}
+		rows.Close()
+	} else {
+		where, args := buildDailyStatsWhere(f, dateStr, dateStr, true)
+		rows, err := db.CentralDB.Query(`
+			SELECT school_id::text, user_id, MAX(user_role),
+			       COALESCE(MAX(request_count), 0),
+			       COALESCE(MAX(visit_count), 0),
+			       MIN(first_seen_at),
+			       MAX(last_seen_at)
+			FROM usage_daily_stats
+			WHERE `+where+`
+			GROUP BY school_id, user_id
+		`, args...)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Kunlik foydalanuvchilarni yuklab bo'lmadi"})
+			return
+		}
+		for rows.Next() {
+			var sid, urole string
+			var uid, reqs, visits int
+			var firstT, lastT sql.NullTime
+			if rows.Scan(&sid, &uid, &urole, &reqs, &visits, &firstT, &lastT) == nil {
+				k := dayUserKey{SchoolID: sid, UserID: uid}
+				item := &dayUserRow{
+					SchoolID:  sid,
+					UserID:    uid,
+					Role:      urole,
+					RoleLabel: analyticsRoleLabelUZ(urole),
+					Requests:  reqs,
+					Visits:    visits,
+				}
+				if firstT.Valid {
+					tc := firstT.Time
+					item.FirstSeenAt = &tc
+				}
+				if lastT.Valid {
+					tc := lastT.Time
+					item.LastSeenAt = &tc
+				}
+				rowMap[k] = item
+			}
+		}
+		rows.Close()
+	}
+
+	// Top feature per (school_id, user_id) on that date
+	fWhere, fArgs := buildDailyStatsWhere(f, dateStr, dateStr, true)
+	fRows, err := db.CentralDB.Query(`
+		SELECT school_id::text, user_id, feature_code,
+		       COALESCE(MAX(request_count), 0) AS reqs,
+		       COALESCE(MAX(visit_count), 0) AS visits
+		FROM usage_daily_stats
+		WHERE `+fWhere+`
+		GROUP BY school_id, user_id, feature_code
+		ORDER BY school_id ASC, user_id ASC, reqs DESC, visits DESC
+	`, fArgs...)
+	if err == nil {
+		for fRows.Next() {
+			var sid, feat string
+			var uid, reqs, visits int
+			if fRows.Scan(&sid, &uid, &feat, &reqs, &visits) == nil {
+				if item, ok := rowMap[dayUserKey{SchoolID: sid, UserID: uid}]; ok && item.TopFeature == "" {
+					item.TopFeature = feat
+					item.TopFeatureLabel = analytics.FeatureLabelUZ(feat)
+				}
+			}
+		}
+		fRows.Close()
+	}
+
+	// Resolve school names and tenant user profiles
+	schools, _ := fetchActiveSchools()
+	schoolNames := make(map[string]string, len(schools))
+	for _, s := range schools {
+		schoolNames[s.ID] = s.Name
+	}
+
+	usersBySchool := make(map[string][]int)
+	for k := range rowMap {
+		usersBySchool[k.SchoolID] = append(usersBySchool[k.SchoolID], k.UserID)
+	}
+	identitiesBySchool := make(map[string]map[int]tenantUserIdentity, len(usersBySchool))
+	for sid, uids := range usersBySchool {
+		identitiesBySchool[sid] = fetchTenantUserIdentities(sid, uids)
+	}
+
+	items := make([]dayUserRow, 0, len(rowMap))
+	totalReqs := 0
+	totalVisits := 0
+	for k, item := range rowMap {
+		item.SchoolName = schoolNames[k.SchoolID]
+		if ident, ok := identitiesBySchool[k.SchoolID][k.UserID]; ok {
+			if ident.FullName != "" {
+				item.FullName = ident.FullName
+			}
+			item.Phone = ident.Phone
+			if item.Role == "" && ident.Role != "" {
+				item.Role = ident.Role
+				item.RoleLabel = analyticsRoleLabelUZ(ident.Role)
+			}
+		}
+		if item.FullName == "" {
+			item.FullName = fmt.Sprintf("Foydalanuvchi #%d", item.UserID)
+		}
+		totalReqs += item.Requests
+		totalVisits += item.Visits
+		items = append(items, *item)
+	}
+
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Requests != items[j].Requests {
+			return items[i].Requests > items[j].Requests
+		}
+		if items[i].Visits != items[j].Visits {
+			return items[i].Visits > items[j].Visits
+		}
+		return items[i].FullName < items[j].FullName
+	})
+
+	c.JSON(http.StatusOK, gin.H{
+		"date":           dateStr,
+		"total_users":    len(items),
+		"total_requests": totalReqs,
+		"total_visits":   totalVisits,
+		"items":          items,
+	})
+}
+
+// GetDayUserRequests returns what requests a specific user sent on a given date:
+// both per-feature breakdown (usage_daily_stats) and exact HTTP endpoint counts (usage_user_endpoint_daily).
+func (h *AnalyticsHandler) GetDayUserRequests(c *gin.Context) {
+	dateStr := strings.TrimSpace(c.Query("date"))
+	if _, err := time.Parse("2006-01-02", dateStr); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Noto'g'ri date formati (YYYY-MM-DD kutilmoqda)"})
+		return
+	}
+	schoolID := strings.TrimSpace(c.Query("school_id"))
+	if _, err := uuid.Parse(schoolID); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "school_id majburiy (UUID)"})
+		return
+	}
+	userID, err := strconv.Atoi(strings.TrimSpace(c.Query("user_id")))
+	if err != nil || userID <= 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "user_id majburiy"})
+		return
+	}
+
+	// User summary from usage_user_daily
+	var uRole string
+	var totalReqs, totalVisits int
+	var firstSeen, lastSeen sql.NullTime
+	_ = db.CentralDB.QueryRow(`
+		SELECT user_role, COALESCE(request_count, 0), COALESCE(session_count, 0), first_seen_at, last_seen_at
+		FROM usage_user_daily
+		WHERE school_id = $1 AND activity_date = $2 AND user_id = $3
+	`, schoolID, dateStr, userID).Scan(&uRole, &totalReqs, &totalVisits, &firstSeen, &lastSeen)
+
+	// Per-feature breakdown from usage_daily_stats (deduped across multi-child parent rows via MAX)
+	type featureBreakdown struct {
+		FeatureCode string     `json:"feature_code"`
+		Label       string     `json:"label"`
+		Requests    int        `json:"requests"`
+		Visits      int        `json:"visits"`
+		SharePct    float64    `json:"share_pct"`
+		FirstSeenAt *time.Time `json:"first_seen_at"`
+		LastSeenAt  *time.Time `json:"last_seen_at"`
+	}
+	byFeature := make([]featureBreakdown, 0)
+	fRows, err := db.CentralDB.Query(`
+		SELECT feature_code,
+		       COALESCE(MAX(request_count), 0) AS reqs,
+		       COALESCE(MAX(visit_count), 0) AS visits,
+		       MIN(first_seen_at),
+		       MAX(last_seen_at)
+		FROM usage_daily_stats
+		WHERE school_id = $1 AND activity_date = $2 AND user_id = $3
+		GROUP BY feature_code
+		ORDER BY reqs DESC, visits DESC
+	`, schoolID, dateStr, userID)
+	featureReqSum := 0
+	if err == nil {
+		for fRows.Next() {
+			var fb featureBreakdown
+			var ft, lt sql.NullTime
+			if fRows.Scan(&fb.FeatureCode, &fb.Requests, &fb.Visits, &ft, &lt) == nil {
+				fb.Label = analytics.FeatureLabelUZ(fb.FeatureCode)
+				if ft.Valid {
+					tc := ft.Time
+					fb.FirstSeenAt = &tc
+				}
+				if lt.Valid {
+					tc := lt.Time
+					fb.LastSeenAt = &tc
+				}
+				featureReqSum += fb.Requests
+				byFeature = append(byFeature, fb)
+			}
+		}
+		fRows.Close()
+	}
+	if totalReqs == 0 && featureReqSum > 0 {
+		totalReqs = featureReqSum
+	}
+	denom := totalReqs
+	if featureReqSum > denom {
+		denom = featureReqSum
+	}
+	for i := range byFeature {
+		if denom > 0 {
+			byFeature[i].SharePct = float64(int((float64(byFeature[i].Requests)/float64(denom))*1000+0.5)) / 10.0
+		}
+	}
+
+	// Exact HTTP endpoints from usage_user_endpoint_daily (if table exists and has rows)
+	type endpointBreakdown struct {
+		Method       string     `json:"method"`
+		RoutePath    string     `json:"route_path"`
+		FeatureCode  string     `json:"feature_code"`
+		FeatureLabel string     `json:"feature_label"`
+		Requests     int        `json:"requests"`
+		FirstSeenAt  *time.Time `json:"first_seen_at"`
+		LastSeenAt   *time.Time `json:"last_seen_at"`
+	}
+	endpoints := make([]endpointBreakdown, 0)
+	eRows, err := db.CentralDB.Query(`
+		SELECT http_method, route_path, feature_code, request_count, first_seen_at, last_seen_at
+		FROM usage_user_endpoint_daily
+		WHERE school_id = $1 AND activity_date = $2 AND user_id = $3
+		ORDER BY request_count DESC, last_seen_at DESC
+	`, schoolID, dateStr, userID)
+	if err == nil {
+		for eRows.Next() {
+			var ep endpointBreakdown
+			var ft, lt sql.NullTime
+			if eRows.Scan(&ep.Method, &ep.RoutePath, &ep.FeatureCode, &ep.Requests, &ft, &lt) == nil {
+				ep.FeatureLabel = analytics.FeatureLabelUZ(ep.FeatureCode)
+				if ft.Valid {
+					tc := ft.Time
+					ep.FirstSeenAt = &tc
+				}
+				if lt.Valid {
+					tc := lt.Time
+					ep.LastSeenAt = &tc
+				}
+				endpoints = append(endpoints, ep)
+			}
+		}
+		eRows.Close()
+	}
+
+	// Resolve school name & user identity
+	var schoolName string
+	_ = db.CentralDB.QueryRow(`SELECT name FROM schools WHERE id = $1`, schoolID).Scan(&schoolName)
+	identMap := fetchTenantUserIdentities(schoolID, []int{userID})
+	ident := identMap[userID]
+	fullName := ident.FullName
+	if fullName == "" {
+		fullName = fmt.Sprintf("Foydalanuvchi #%d", userID)
+	}
+	if uRole == "" {
+		uRole = ident.Role
+	}
+
+	var firstPtr, lastPtr *time.Time
+	if firstSeen.Valid {
+		tc := firstSeen.Time
+		firstPtr = &tc
+	}
+	if lastSeen.Valid {
+		tc := lastSeen.Time
+		lastPtr = &tc
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"date": dateStr,
+		"user": gin.H{
+			"user_id":        userID,
+			"full_name":      fullName,
+			"phone":          ident.Phone,
+			"role":           uRole,
+			"role_label":     analyticsRoleLabelUZ(uRole),
+			"school_id":      schoolID,
+			"school_name":    schoolName,
+			"total_requests": totalReqs,
+			"total_visits":   totalVisits,
+			"first_seen_at":  firstPtr,
+			"last_seen_at":   lastPtr,
+		},
+		"by_feature": byFeature,
+		"endpoints":  endpoints,
+	})
+}

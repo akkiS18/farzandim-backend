@@ -71,6 +71,8 @@ func UsageTrackerMiddleware() gin.HandlerFunc {
 			UserID:          userID,
 			Role:            role,
 			FeatureCode:     feature,
+			Method:          c.Request.Method,
+			RoutePath:       fullPath,
 			TargetClassID:   targetClassID,
 			TargetStudentID: targetStudentID,
 			OccurredAt:      time.Now(),

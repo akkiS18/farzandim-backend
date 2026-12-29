@@ -20,9 +20,12 @@ func NewTelegramHandler() *TelegramHandler {
 
 // GetTelegramConfig handler
 func (h *TelegramHandler) GetTelegramConfig(c *gin.Context) {
-	schoolID := c.GetHeader("X-School-ID")
+	schoolID := strings.TrimSpace(c.GetString("currentSchoolID"))
 	if schoolID == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "X-School-ID header talab qilinadi"})
+		schoolID = strings.TrimSpace(c.GetString("schoolID"))
+	}
+	if schoolID == "" {
+		c.JSON(http.StatusForbidden, gin.H{"error": "Maktab konteksti aniqlanmadi"})
 		return
 	}
 
@@ -35,6 +38,14 @@ func (h *TelegramHandler) GetTelegramConfig(c *gin.Context) {
 
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Central DB-dan maktab ma'lumotlarini yuklashda xatolik"})
+		return
+	}
+
+	if c.GetString("role") != "ADMIN" {
+		c.JSON(http.StatusOK, gin.H{
+			"bot_username": botUsername,
+			"has_token":    botToken != "",
+		})
 		return
 	}
 
@@ -58,9 +69,12 @@ func (h *TelegramHandler) GetTelegramConfig(c *gin.Context) {
 
 // SaveTelegramConfig handler
 func (h *TelegramHandler) SaveTelegramConfig(c *gin.Context) {
-	schoolID := c.GetHeader("X-School-ID")
+	schoolID := strings.TrimSpace(c.GetString("currentSchoolID"))
 	if schoolID == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "X-School-ID header talab qilinadi"})
+		schoolID = strings.TrimSpace(c.GetString("schoolID"))
+	}
+	if schoolID == "" {
+		c.JSON(http.StatusForbidden, gin.H{"error": "Maktab konteksti aniqlanmadi"})
 		return
 	}
 

@@ -19,9 +19,12 @@ type Config struct {
 	// base domains, e.g. "akademx.uz,farzandim-edu.uz". Each domain and all its subdomains
 	// are allowed as https CORS origins.
 	AllowedOriginDomains []string
-	TelegramBotToken     string
-	FeedbackBotToken     string
-	FeedbackAdminChatIDs []int64
+	TelegramBotToken      string
+	FeedbackBotToken      string
+	FeedbackAdminChatIDs  []int64
+	GoogleClientIDs       []string
+	GamesAPIURL           string
+	InternalServiceSecret string
 }
 
 func LoadConfig() *Config {
@@ -41,6 +44,25 @@ func LoadConfig() *Config {
 	telegramBotToken := getEnv("TELEGRAM_BOT_TOKEN", "")
 	feedbackBotToken := getEnv("FEEDBACK_BOT_TOKEN", "")
 	adminIDsStr := getEnv("FEEDBACK_ADMIN_CHAT_IDS", "")
+	rawGoogleClientIDs := getEnv("GOOGLE_CLIENT_IDS", "")
+	if singleID := strings.TrimSpace(getEnv("GOOGLE_CLIENT_ID", "")); singleID != "" {
+		if rawGoogleClientIDs != "" {
+			rawGoogleClientIDs = singleID + "," + rawGoogleClientIDs
+		} else {
+			rawGoogleClientIDs = singleID
+		}
+	}
+	var googleClientIDs []string
+	seenClientID := map[string]bool{}
+	for _, part := range strings.Split(rawGoogleClientIDs, ",") {
+		cid := strings.TrimSpace(part)
+		if cid != "" && !seenClientID[cid] {
+			seenClientID[cid] = true
+			googleClientIDs = append(googleClientIDs, cid)
+		}
+	}
+	gamesAPIURL := strings.TrimRight(strings.TrimSpace(getEnv("GAMES_API_URL", "http://localhost:6561")), "/")
+	internalServiceSecret := strings.TrimSpace(getEnv("INTERNAL_SERVICE_SECRET", ""))
 
 	var feedbackAdminChatIDs []int64
 	if adminIDsStr != "" {
@@ -65,9 +87,12 @@ func LoadConfig() *Config {
 		PGRootURL:            pgRootURL,
 		JWTSecret:            jwtSecret,
 		AllowedOriginDomains: allowedOriginDomains,
-		TelegramBotToken:     telegramBotToken,
-		FeedbackBotToken:     feedbackBotToken,
-		FeedbackAdminChatIDs: feedbackAdminChatIDs,
+		TelegramBotToken:      telegramBotToken,
+		FeedbackBotToken:      feedbackBotToken,
+		FeedbackAdminChatIDs:  feedbackAdminChatIDs,
+		GoogleClientIDs:       googleClientIDs,
+		GamesAPIURL:           gamesAPIURL,
+		InternalServiceSecret: internalServiceSecret,
 	}
 }
 

@@ -410,6 +410,11 @@ func (h *TenantUserHandler) UpdateTeacher(c *gin.Context) {
 		return
 	}
 
+	if strings.TrimSpace(req.RoleName) != "" && callerRole != "ADMIN" {
+		c.JSON(http.StatusForbidden, gin.H{"error": "Ruxsat berilmagan: foydalanuvchi rolini faqat admin o'zgartira oladi"})
+		return
+	}
+
 	tenantDBVal, _ := c.Get("tenantDB")
 	dbConn := tenantDBVal.(*sql.DB)
 
@@ -444,7 +449,7 @@ func (h *TenantUserHandler) UpdateTeacher(c *gin.Context) {
 	}
 
 	roleID := oldUser.RoleID
-	if req.RoleName != "" {
+	if req.RoleName != "" && callerRole == "ADMIN" {
 		req.RoleName = strings.ToUpper(req.RoleName)
 		if req.RoleName != "MAIN_TEACHER" && req.RoleName != "SUBJECT_TEACHER" && req.RoleName != "ADMIN" {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "Rol faqat MAIN_TEACHER, SUBJECT_TEACHER yoki ADMIN bo'lishi mumkin"})
@@ -1159,6 +1164,30 @@ func (h *TenantUserHandler) UpdateClassTeacher(c *gin.Context) {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to query assignment", "details": err.Error()})
 		}
 		return
+	}
+
+	userRole := c.GetString("role")
+	currentUserID, _ := strconv.Atoi(c.GetString("userID"))
+	if userRole != "ADMIN" {
+		if userRole != "MAIN_TEACHER" && userRole != "SUBJECT_TEACHER" {
+			c.JSON(http.StatusForbidden, gin.H{"error": "Ruxsat berilmagan: faqat admin va ushbu sinf rahbari biriktiruvni o'zgartira oladi"})
+			return
+		}
+		var isMain bool
+		err = tx.QueryRow(`
+			SELECT EXISTS(
+				SELECT 1 FROM class_teachers
+				WHERE class_id = $1 AND teacher_id = $2 AND is_main_teacher = true AND is_deleted = false
+			)
+		`, oldMapping.ClassID, currentUserID).Scan(&isMain)
+		if err != nil || !isMain {
+			c.JSON(http.StatusForbidden, gin.H{"error": "Ruxsat berilmagan: siz ushbu sinf rahbari emassiz"})
+			return
+		}
+		if req.IsMainTeacher != nil && *req.IsMainTeacher && !oldMapping.IsMainTeacher {
+			c.JSON(http.StatusForbidden, gin.H{"error": "Ruxsat berilmagan: faqat admin sinf rahbarini tayinlay oladi"})
+			return
+		}
 	}
 
 	var finalSubjectID sql.NullInt64

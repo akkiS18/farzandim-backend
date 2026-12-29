@@ -139,6 +139,101 @@ type ChangePasswordRequest struct {
 	NewPassword string `json:"new_password" binding:"required"`
 }
 
+type VerifyPasswordRequest struct {
+	Password string `json:"password" binding:"required"`
+}
+
+func (h *AuthHandler) VerifyPassword(c *gin.Context) {
+	var req VerifyPasswordRequest
+	if err := c.ShouldBindJSON(&req); err != nil || strings.TrimSpace(req.Password) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Parol kiritilishi shart"})
+		return
+	}
+
+	userIDVal, exists := c.Get("userID")
+	if !exists {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized: User ID missing"})
+		return
+	}
+	userIDStr, ok := userIDVal.(string)
+	if !ok || strings.TrimSpace(userIDStr) == "" {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized: Invalid User ID"})
+		return
+	}
+
+	tenantDBVal, exists := c.Get("tenantDB")
+	if !exists || tenantDBVal == nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Tenant database mapping failure"})
+		return
+	}
+	tenantDB, ok := tenantDBVal.(*sql.DB)
+	if !ok || tenantDB == nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Tenant database mapping failure"})
+		return
+	}
+
+	schoolID := c.GetString("currentSchoolID")
+	attemptKey := "verify:" + schoolID + ":" + userIDStr
+	if lockedSecs, blocked := loginAttempts.checkBlocked(attemptKey); blocked {
+		c.JSON(http.StatusTooManyRequests, gin.H{
+			"error":                "Juda ko'p noto'g'ri urinishlar. Birozdan so'ng qayta urinib ko'ring",
+			"error_code":           "TOO_MANY_ATTEMPTS",
+			"remaining_attempts":   0,
+			"max_attempts":         maxLoginAttempts,
+			"locked_until_seconds": lockedSecs,
+		})
+		return
+	}
+
+	userID, err := strconv.Atoi(userIDStr)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Malformed User ID"})
+		return
+	}
+
+	var passwordHash string
+	err = tenantDB.QueryRow(
+		"SELECT password_hash FROM users WHERE id = $1 AND is_deleted = false",
+		userID,
+	).Scan(&passwordHash)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "Foydalanuvchi topilmadi"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Parolni tekshirishda xatolik"})
+		return
+	}
+
+	bcryptSemaphore <- struct{}{}
+	err = bcrypt.CompareHashAndPassword([]byte(passwordHash), []byte(req.Password))
+	<-bcryptSemaphore
+
+	if err != nil {
+		remaining, lockedSecs := loginAttempts.recordFailure(attemptKey)
+		if lockedSecs > 0 {
+			c.JSON(http.StatusTooManyRequests, gin.H{
+				"error":                "Juda ko'p noto'g'ri urinishlar. 15 daqiqadan so'ng qayta urinib ko'ring",
+				"error_code":           "TOO_MANY_ATTEMPTS",
+				"remaining_attempts":   0,
+				"max_attempts":         maxLoginAttempts,
+				"locked_until_seconds": lockedSecs,
+			})
+			return
+		}
+		c.JSON(http.StatusForbidden, gin.H{
+			"error":              "Kiritilgan parol noto'g'ri",
+			"error_code":         "INVALID_PASSWORD",
+			"remaining_attempts": remaining,
+			"max_attempts":       maxLoginAttempts,
+		})
+		return
+	}
+
+	loginAttempts.reset(attemptKey)
+	c.JSON(http.StatusOK, gin.H{"verified": true})
+}
+
 func (h *AuthHandler) ChangePassword(c *gin.Context) {
 	var req ChangePasswordRequest
 	if err := c.ShouldBindJSON(&req); err != nil {

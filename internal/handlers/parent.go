@@ -897,6 +897,40 @@ func (h *ParentHandler) GetParent(c *gin.Context) {
 		return
 	}
 
+	userRole := c.GetString("role")
+	currentUserID, _ := strconv.Atoi(c.GetString("userID"))
+
+	if userRole != "ADMIN" {
+		if userRole == "PARENT" {
+			if currentUserID != parentID {
+				c.JSON(http.StatusForbidden, gin.H{"error": "Ruxsat berilmagan: siz faqat shaxsiy profilingizni ko'rishingiz mumkin"})
+				return
+			}
+		} else if userRole == "MAIN_TEACHER" || userRole == "SUBJECT_TEACHER" {
+			tenantDBVal, exists := c.Get("tenantDB")
+			if !exists {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "Database connection missing"})
+				return
+			}
+			dbConnCheck := tenantDBVal.(*sql.DB)
+			var isMain bool
+			err = dbConnCheck.QueryRow(`
+				SELECT EXISTS(
+					SELECT 1 FROM class_teachers ct
+					JOIN students s ON ct.class_id = s.class_id AND s.is_deleted = false
+					JOIN student_parents sp ON sp.student_id = s.id
+					WHERE sp.parent_id = $1 AND ct.teacher_id = $2 AND ct.is_main_teacher = true AND ct.is_deleted = false
+				)`, parentID, currentUserID).Scan(&isMain)
+			if err != nil || !isMain {
+				c.JSON(http.StatusForbidden, gin.H{"error": "Ruxsat berilmagan: siz ushbu o'quvchining sinf rahbari emassiz"})
+				return
+			}
+		} else {
+			c.JSON(http.StatusForbidden, gin.H{"error": "Ruxsat berilmagan"})
+			return
+		}
+	}
+
 	tenantDBVal, _ := c.Get("tenantDB")
 	dbConn := tenantDBVal.(*sql.DB)
 
@@ -1056,6 +1090,12 @@ type ResolveParentConflictRequest struct {
 
 // ResolveParentConflict updates an existing parent's details in DB with Excel data
 func (h *ParentHandler) ResolveParentConflict(c *gin.Context) {
+	userRole := c.GetString("role")
+	if userRole != "ADMIN" && userRole != "MAIN_TEACHER" && userRole != "SUBJECT_TEACHER" {
+		c.JSON(http.StatusForbidden, gin.H{"error": "Ruxsat berilmagan: faqat admin yoki sinf rahbari ota-ona ma'lumotlarini yangilay oladi"})
+		return
+	}
+
 	var req ResolveParentConflictRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request body"})
@@ -1064,6 +1104,38 @@ func (h *ParentHandler) ResolveParentConflict(c *gin.Context) {
 
 	tenantDBVal, _ := c.Get("tenantDB")
 	dbConn := tenantDBVal.(*sql.DB)
+
+	if userRole != "ADMIN" {
+		currentUserID, _ := strconv.Atoi(c.GetString("userID"))
+		var isMain bool
+		err := dbConn.QueryRow(`
+			SELECT EXISTS(
+				SELECT 1 FROM class_teachers
+				WHERE teacher_id = $1 AND is_main_teacher = true AND is_deleted = false
+			)
+		`, currentUserID).Scan(&isMain)
+		if err != nil || !isMain {
+			c.JSON(http.StatusForbidden, gin.H{"error": "Ruxsat berilmagan: faqat sinf rahbari yoki admin ushbu amalni bajara oladi"})
+			return
+		}
+	}
+
+	var isParent bool
+	err := dbConn.QueryRow(`
+		SELECT EXISTS(
+			SELECT 1 FROM users u
+			JOIN roles r ON u.role_id = r.id
+			WHERE u.id = $1 AND r.name = 'PARENT' AND u.is_deleted = false
+		)
+	`, req.ParentID).Scan(&isParent)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Foydalanuvchini tekshirishda xatolik"})
+		return
+	}
+	if !isParent {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Ota-ona topilmadi"})
+		return
+	}
 
 	tx, err := dbConn.Begin()
 	if err != nil {

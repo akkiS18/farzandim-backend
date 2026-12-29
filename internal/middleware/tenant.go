@@ -15,56 +15,69 @@ import (
 
 func TenantMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		// 1. Attempt to resolve School ID from header, falling back to JWT context
-		schoolID := c.GetHeader("X-School-ID")
-		if schoolID == "" {
-			if ctxSchoolID, exists := c.Get("schoolID"); exists {
-				if strID, ok := ctxSchoolID.(string); ok && strID != "" {
-					schoolID = strID
+		ctxUserID := strings.TrimSpace(c.GetString("userID"))
+		ctxSchoolID := strings.TrimSpace(c.GetString("schoolID"))
+		headerSchoolID := strings.TrimSpace(c.GetHeader("X-School-ID"))
+
+		var schoolID string
+		if ctxUserID != "" {
+			// Authenticated requests MUST be strictly bound to the signed JWT's school_id.
+			if ctxSchoolID == "" {
+				c.JSON(http.StatusForbidden, gin.H{"error": "Ruxsat berilmagan: token maktabga biriktirilmagan"})
+				c.Abort()
+				return
+			}
+			if headerSchoolID != "" && !strings.EqualFold(headerSchoolID, ctxSchoolID) {
+				c.JSON(http.StatusForbidden, gin.H{"error": "Ruxsat berilmagan: boshqa maktab ma'lumotlariga kirish taqiqlangan"})
+				c.Abort()
+				return
+			}
+			schoolID = ctxSchoolID
+		} else {
+			// 1. Unauthenticated endpoints (login, parent-access, ping): resolve from header first.
+			schoolID = headerSchoolID
+
+			// 2. Fall back to resolving school dynamically by request subdomain (skip generic non-school subdomains like games/localhost on login)
+			subdomain := extractSubdomain(c)
+			isLoginPath := strings.HasSuffix(c.Request.URL.Path, "/login")
+			isGenericSubdomain := subdomain == "localhost" || subdomain == "games" || subdomain == "api" || subdomain == "www"
+
+			if schoolID == "" && !(isLoginPath && isGenericSubdomain) {
+				resolvedID, err := db.FindSchoolIDBySubdomain(subdomain)
+				if err == nil && resolvedID != "" {
+					schoolID = resolvedID
+				} else {
+					log.Printf("[TENANT RESOLUTION WARNING] Subdomain '%s' resolution error: %v", subdomain, err)
 				}
 			}
-		}
 
-		// 2. Fall back to resolving school dynamically by request subdomain (skip generic non-school subdomains like games/localhost on login)
-		subdomain := extractSubdomain(c)
-		isLoginPath := strings.HasSuffix(c.Request.URL.Path, "/login")
-		isGenericSubdomain := subdomain == "localhost" || subdomain == "games" || subdomain == "api" || subdomain == "www"
-
-		if schoolID == "" && !(isLoginPath && isGenericSubdomain) {
-			resolvedID, err := db.FindSchoolIDBySubdomain(subdomain)
-			if err == nil && resolvedID != "" {
-				schoolID = resolvedID
-			} else {
-				log.Printf("[TENANT RESOLUTION WARNING] Subdomain '%s' resolution error: %v", subdomain, err)
-			}
-		}
-
-		// 3. If still empty and this is a login request, try auto-resolving school by user identifier (phone or passport)
-		if schoolID == "" && isLoginPath {
-			bodyBytes, err := io.ReadAll(c.Request.Body)
-			if err == nil && len(bodyBytes) > 0 {
-				c.Request.Body = io.NopCloser(bytes.NewBuffer(bodyBytes)) // restore body for downstream handlers
-				var loginReq struct {
-					Phone      string `json:"phone"`
-					DocumentNo string `json:"document_no"`
-				}
-				if json.Unmarshal(bodyBytes, &loginReq) == nil {
-					identifier := loginReq.DocumentNo
-					if identifier == "" {
-						identifier = loginReq.Phone
+			// 3. If still empty and this is a login request, try auto-resolving school by user identifier (phone or passport)
+			if schoolID == "" && isLoginPath {
+				bodyBytes, err := io.ReadAll(c.Request.Body)
+				if err == nil && len(bodyBytes) > 0 {
+					c.Request.Body = io.NopCloser(bytes.NewBuffer(bodyBytes)) // restore body for downstream handlers
+					var loginReq struct {
+						Phone      string `json:"phone"`
+						DocumentNo string `json:"document_no"`
 					}
-					if identifier != "" {
-						if autoSchoolID, err := db.FindSchoolIDByUserIdentifier(identifier); err == nil && autoSchoolID != "" {
-							schoolID = autoSchoolID
-							log.Printf("[TENANT AUTO-RESOLVE] User '%s' auto-routed to school ID '%s'", identifier, autoSchoolID)
+					if json.Unmarshal(bodyBytes, &loginReq) == nil {
+						identifier := loginReq.DocumentNo
+						if identifier == "" {
+							identifier = loginReq.Phone
+						}
+						if identifier != "" {
+							if autoSchoolID, err := db.FindSchoolIDByUserIdentifier(identifier); err == nil && autoSchoolID != "" {
+								schoolID = autoSchoolID
+								log.Printf("[TENANT AUTO-RESOLVE] User '%s' auto-routed to school ID '%s'", identifier, autoSchoolID)
+							}
 						}
 					}
 				}
-			}
-			// If auto-resolve didn't match a unique school on localhost, fall back to subdomain resolution
-			if schoolID == "" && isGenericSubdomain {
-				if resolvedID, err := db.FindSchoolIDBySubdomain(subdomain); err == nil && resolvedID != "" {
-					schoolID = resolvedID
+				// If auto-resolve didn't match a unique school on localhost, fall back to subdomain resolution
+				if schoolID == "" && isGenericSubdomain {
+					if resolvedID, err := db.FindSchoolIDBySubdomain(subdomain); err == nil && resolvedID != "" {
+						schoolID = resolvedID
+					}
 				}
 			}
 		}
