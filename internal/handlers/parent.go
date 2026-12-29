@@ -109,10 +109,9 @@ func (h *ParentHandler) CreateAndLinkParent(c *gin.Context) {
 		relType = strings.TrimSpace(*req.RelationType)
 	}
 
-	passwordlessInvite := strings.TrimSpace(req.Password) == ""
 	effectivePassword := req.Password
-	if passwordlessInvite {
-		effectivePassword = generateAccessCode6() + generateAccessCode6()
+	if strings.TrimSpace(effectivePassword) == "" {
+		effectivePassword = initialParentPassword
 	}
 
 	res, err := parentSvc.CreateOrLinkParent(tx, services.ParentInput{
@@ -156,22 +155,6 @@ func (h *ParentHandler) CreateAndLinkParent(c *gin.Context) {
 		},
 	})
 
-	var generatedCode *string
-	var expiresAt *time.Time
-	if res.IsNewUser || passwordlessInvite {
-		code := generateAccessCode6()
-		exp := time.Now().Add(7 * 24 * time.Hour)
-		_, _ = tx.Exec(`UPDATE parent_access_codes SET is_used = true WHERE parent_id = $1 AND is_used = false`, res.ParentID)
-		_, codeErr := tx.Exec(`
-			INSERT INTO parent_access_codes (student_id, parent_id, parent_phone, code, is_used, expires_at)
-			VALUES ($1, $2, $3, $4, false, $5)
-		`, actualStudentID, res.ParentID, utils.NormalizePhone(req.Phone), code, exp)
-		if codeErr == nil {
-			generatedCode = &code
-			expiresAt = &exp
-		}
-	}
-
 	if err := tx.Commit(); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to save link transaction"})
 		return
@@ -181,10 +164,6 @@ func (h *ParentHandler) CreateAndLinkParent(c *gin.Context) {
 		"message":     "Ota-ona muvaffaqiyatli bog'landi",
 		"parent_id":   res.ParentID,
 		"is_new_user": res.IsNewUser,
-	}
-	if generatedCode != nil {
-		resp["access_code"] = *generatedCode
-		resp["expires_at"] = expiresAt
 	}
 	c.JSON(http.StatusCreated, resp)
 }
@@ -849,8 +828,9 @@ func (h *ParentHandler) UpdateParent(c *gin.Context) {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Parolni shifrlashda xatolik"})
 			return
 		}
-		setClauses = append(setClauses, fmt.Sprintf("password_hash = $%d", len(args)+1))
-		args = append(args, string(hashed))
+		// A custom password ends the initial-password period; resetting to the initial one restarts it.
+		setClauses = append(setClauses, fmt.Sprintf("password_hash = $%d", len(args)+1), fmt.Sprintf("password_reset_required = $%d", len(args)+2))
+		args = append(args, string(hashed), *req.Password == initialParentPassword)
 	}
 	args = append(args, parentID)
 

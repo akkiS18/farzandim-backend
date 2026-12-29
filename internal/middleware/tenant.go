@@ -2,11 +2,15 @@ package middleware
 
 import (
 	"bytes"
+	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/farzandim/backend/internal/db"
@@ -99,12 +103,41 @@ func TenantMiddleware() gin.HandlerFunc {
 			return
 		}
 
+		// The token only proves who the user is. Role and account state come from the database,
+		// so a demoted or deleted user loses access at once, not when the token expires.
+		if ctxUserID != "" {
+			userID, convErr := strconv.Atoi(ctxUserID)
+			if convErr != nil {
+				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "Invalid or expired token"})
+				return
+			}
+			role, roleErr := CurrentTenantRole(c.Request.Context(), tenantDB, userID)
+			if errors.Is(roleErr, sql.ErrNoRows) {
+				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "Foydalanuvchi hisobi o'chirilgan yoki faol emas"})
+				return
+			}
+			if roleErr != nil {
+				c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "Foydalanuvchini tekshirib bo'lmadi, qayta urinib ko'ring"})
+				return
+			}
+			c.Set("role", role)
+		}
+
 		// 4. Set the DB pool in the request context for handlers to consume
 		c.Set("tenantDB", tenantDB)
 		c.Set("currentSchoolID", schoolID)
 
 		c.Next()
 	}
+}
+
+// CurrentTenantRole returns the role an active user has now, or sql.ErrNoRows if there is no such user.
+func CurrentTenantRole(ctx context.Context, tenantDB *sql.DB, userID int) (string, error) {
+	var role string
+	err := tenantDB.QueryRowContext(ctx,
+		"SELECT r.name FROM users u JOIN roles r ON r.id = u.role_id WHERE u.id = $1 AND u.is_deleted = false",
+		userID).Scan(&role)
+	return role, err
 }
 
 func extractSubdomain(c *gin.Context) string {

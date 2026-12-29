@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"database/sql"
+	"errors"
 	"net/http"
 	"regexp"
 	"runtime"
@@ -24,6 +25,9 @@ import (
 const (
 	maxLoginAttempts = 5
 	loginLockWindow  = 15 * time.Minute
+
+	// Initial password of new parent accounts; the app asks to change it at first login.
+	initialParentPassword = "123456"
 )
 
 type loginAttemptState struct {
@@ -471,6 +475,10 @@ func (h *AuthHandler) LoginSuperAdmin(c *gin.Context) {
 	})
 }
 
+func canUseInitialParentPassword(role, password string, passwordResetRequired bool) bool {
+	return role == "PARENT" && passwordResetRequired && password == initialParentPassword
+}
+
 func (h *AuthHandler) LoginTenantUser(c *gin.Context) {
 	var req LoginRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -592,9 +600,9 @@ func (h *AuthHandler) LoginTenantUser(c *gin.Context) {
 	<-bcryptSemaphore
 
 	if err != nil {
-		// Fallback for parents created during past imports with auto-generated passwords:
-		// If role is PARENT and password entered is default "123" or "123456", update hash to req.Password and allow login!
-		if roleName == "PARENT" && (req.Password == "123" || req.Password == "123456") {
+		// Parents imported with an auto-generated password may use the initial password, but only
+		// until they set their own. Otherwise anyone knowing a passport number could take the account over.
+		if canUseInitialParentPassword(roleName, req.Password, passwordResetRequired) {
 			newHash, hashErr := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
 			if hashErr == nil {
 				_, _ = tenantDB.Exec("UPDATE users SET password_hash = $1 WHERE id = $2", string(newHash), userID)
@@ -744,19 +752,23 @@ func (h *AuthHandler) RefreshToken(c *gin.Context) {
 		return
 	}
 
-	var userActive bool
-	err = tDB.QueryRow("SELECT EXISTS(SELECT 1 FROM users WHERE id = $1 AND is_deleted = false)", userID).Scan(&userActive)
-	if err != nil || !userActive {
+	// The role always comes from the database: a refresh token must not keep a role that was taken away.
+	currentRole, err := middleware.CurrentTenantRole(c.Request.Context(), tDB, userID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Foydalanuvchini tekshirib bo'lmadi, qayta urinib ko'ring"})
+		return
+	}
+	if err != nil {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "Foydalanuvchi hisobi o'chirilgan yoki faol emas"})
 		return
 	}
 
-	newAccessToken, err := h.generateJWT(claims.UserID, claims.Role, claims.SchoolID, "access", 24*time.Hour)
+	newAccessToken, err := h.generateJWT(claims.UserID, currentRole, claims.SchoolID, "access", 24*time.Hour)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to issue access token"})
 		return
 	}
-	newRefreshToken, err := h.generateJWT(claims.UserID, claims.Role, claims.SchoolID, "refresh", 365*24*time.Hour)
+	newRefreshToken, err := h.generateJWT(claims.UserID, currentRole, claims.SchoolID, "refresh", 365*24*time.Hour)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to issue refresh token"})
 		return

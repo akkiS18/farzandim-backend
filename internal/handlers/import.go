@@ -269,32 +269,15 @@ func (h *ImportHandler) ListUsers(c *gin.Context) {
 	}
 
 	// Teacher authorization check: If the caller is a teacher (MAIN_TEACHER or SUBJECT_TEACHER)
-	// and requesting STUDENT or PARENT list, they must be assigned to the class
-	if currentRole != "ADMIN" && currentRole != "PARENT" && currentRole != "STUDENT" && (roleFilter == "STUDENT" || roleFilter == "PARENT") {
+	// they only ever see people of the classes they are assigned to, whatever filters the request carries.
+	if currentRole != "ADMIN" && currentRole != "PARENT" && currentRole != "STUDENT" {
 		teacherUserID, _ := strconv.Atoi(userIDStr)
-		if classFilter != "" {
-			cid, err := strconv.Atoi(classFilter)
-			if err == nil {
-				var isAssigned bool
-				_ = dbConn.QueryRow(`
-					SELECT EXISTS(
-						SELECT 1 FROM class_teachers 
-						WHERE class_id = $1 AND teacher_id = $2 AND is_deleted = false
-					)
-				`, cid, teacherUserID).Scan(&isAssigned)
-				if !isAssigned {
-					c.JSON(http.StatusOK, []TenantUserResponse{})
-					return
-				}
-			}
-		} else {
-			query += fmt.Sprintf(` AND s.class_id IN (
-				SELECT class_id FROM class_teachers 
-				WHERE teacher_id = $%d AND is_deleted = false
-			)`, argCount)
-			args = append(args, teacherUserID)
-			argCount++
-		}
+		query += fmt.Sprintf(` AND s.class_id IN (
+			SELECT class_id FROM class_teachers
+			WHERE teacher_id = $%d AND is_deleted = false
+		)`, argCount)
+		args = append(args, teacherUserID)
+		argCount++
 	}
 
 	if classFilter != "" && roleFilter != "PARENT" {
@@ -2455,7 +2438,7 @@ func (h *ImportHandler) BatchImportStudentsSmart(c *gin.Context) {
 				MiddleName:   pMiddlePtr,
 				Passport:     pDocPtr,
 				Phone:        phone,
-				Password:     "123456",
+				Password:     initialParentPassword,
 				RelationType: relType,
 				StudentID:    &studentID,
 			})
